@@ -5,6 +5,8 @@ import NightriseCore
 /// arithmetic behind the figures is in `DetailSummary.swift`.
 struct DetailTiles: View {
     let series: DetailSeries
+    /// The battery outlook as of the end of the range.
+    let forecast: BatteryForecast.Outlook?
 
     var body: some View {
         let s = series
@@ -26,10 +28,11 @@ struct DetailTiles: View {
                 ("Peak", DetailFormat.watts(s.systemLoad.compactMap { $0 }.max())),
                 ("Energy", energy),
             ])
-            tile("Battery", "battery.75percent", PlotColor.charger, wholePercent(s.batteryPercent.compactMap { $0 }.last), note: batteryChange, [
+            tile("Battery", "battery.75percent", PlotColor.charger, batteryLevels, [
                 ("Health", health),
-                ("Cycles", s.batteryCycles.map(String.init) ?? "–"),
+                (s.endsOnAC == true ? "Charged ETA" : "Dead ETA", timeLeft),
             ])
+            .help(batteryHelp)
             tile("Kept awake", "cup.and.saucer", PlotColor.session, DetailFormat.duration(s.seconds(on: s.session)), [
                 ("Asleep", DetailFormat.duration(s.sleeps.reduce(0) { $0 + $1.end - $1.start })),
                 ("Lid closed", DetailFormat.duration(s.seconds(on: s.lidClosed))),
@@ -41,8 +44,8 @@ struct DetailTiles: View {
         HStack(alignment: .center, spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
-                    Image(systemName: symbol).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(color)
-                    Text(title.uppercased()).font(.system(size: 9.5, weight: .semibold)).tracking(0.5).foregroundStyle(.secondary)
+                    Image(systemName: symbol).font(.system(size: 8.5, weight: .semibold)).foregroundStyle(color)
+                    Text(title.uppercased()).font(.system(size: 8, weight: .semibold)).tracking(0.3).foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.75)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -93,11 +96,35 @@ struct DetailTiles: View {
         guard let wh = series.energy else { return "–" }
         return wh >= 9.95 ? String(format: "≈ %.0f Wh", wh) : String(format: "≈ %.1f Wh", wh)
     }
-    private var batteryChange: String {
+    /// The charge at the start and end of the range, or just the one when it didn't move.
+    private var batteryLevels: String {
         let v = series.batteryPercent.compactMap { $0 }
-        guard let first = v.first, let last = v.last else { return "" }
-        let change = last - first
-        return abs(change) < 0.5 ? "steady" : String(format: "%+.0f%%", change)
+        guard let first = v.first, let last = v.last else { return "–" }
+        return first.rounded() == last.rounded() ? wholePercent(last) : "\(wholePercent(first)) → \(wholePercent(last))"
+    }
+    /// How long until the battery is full, at the rate it charged in this range, or until the
+    /// Mac hibernates, at the rate the forecast expects.
+    private var timeLeft: String {
+        let seconds: Double?
+        if series.endsOnAC == true {
+            seconds = series.chargeRemaining
+        } else if let forecast, let level = series.batteryLevel ?? forecast.level {
+            seconds = max(0, level - BatteryForecast.floor) / forecast.drain * 3600
+        } else {
+            seconds = nil
+        }
+        return seconds.map { "≈ \(DetailFormat.duration($0))" } ?? "–"
+    }
+    private var batteryHelp: String {
+        if series.endsOnAC == true {
+            guard let rate = series.batteryRate(charging: true) else { return "" }
+            return String(format: "Charging %.1f%% an hour on the charger in this range. The estimate is the time until the battery is full at that rate.", rate)
+        }
+        guard let forecast else { return "" }
+        var text = String(format: "Expecting about %@ (%.1f%% an hour), based on recent use. The estimate is the time until the Mac hibernates at that rate.",
+                          DetailFormat.watts(forecast.watts), forecast.drain)
+        if let measured = series.batteryRate(charging: false) { text += String(format: " On battery in this range it drained %.1f%% an hour.", measured) }
+        return text
     }
     private var health: String {
         guard let full = series.batteryFull.compactMap({ $0 }).last, let design = series.batteryDesign, design > 0 else { return "–" }

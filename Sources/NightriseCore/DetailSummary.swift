@@ -78,4 +78,59 @@ extension DetailSeries {
     public func seconds(on state: [Bool?]) -> Double {
         Double(heldColumns().filter { $0.flatMap { state[$0] } == true }.count) * bucket
     }
+
+    /// How fast the charge moved while the Mac stayed on one power source, in percent of a full
+    /// charge per hour: the fall on battery, or the rise on the charger when `charging`. It is
+    /// the change between readings that follow one another with the source the same throughout,
+    /// over the time those readings span. Time on the other source, and silences such as sleep,
+    /// don't count. Nil without at least `minimum` seconds on the source, or when the charge
+    /// didn't move that way.
+    public func batteryRate(charging: Bool, minimum: Double = 300) -> Double? {
+        let gap = max(columnsPerMinute, reach)
+        var change = 0.0, seconds = 0.0, previous: Int?
+        for i in 0..<count where batteryPercent[i] != nil {
+            defer { previous = i }
+            guard let p = previous, i - p <= gap, onAC[p] == charging, onAC[i] == charging,
+                  (p...i).allSatisfy({ onAC[$0] != !charging }) else { continue }
+            // The battery's own current has the last word: a reading taken while charge was
+            // flowing in is no evidence of how fast the battery drains, nor one taken while it
+            // was flowing out of how fast it charges.
+            let wrongWay = { (amps: Double?) in charging ? (amps ?? 0) < 0 : (amps ?? 0) > 0 }
+            if wrongWay(batteryCurrent[p]) || wrongWay(batteryCurrent[i]) { continue }
+            // The charge in mAh is finer than the whole percent the menu bar shows.
+            if let a = batteryCharge[p], let b = batteryCharge[i], let full = batteryFull[i], full > 0 {
+                change += (b - a) / full * 100
+            } else if let a = batteryPercent[p], let b = batteryPercent[i] {
+                change += b - a
+            }
+            // The readings' own times where known: columns are too coarse a clock for a short run.
+            if batteryTime.indices.contains(i), let from = batteryTime[p], let to = batteryTime[i] {
+                seconds += to - from
+            } else {
+                seconds += Double(i - p) * bucket
+            }
+        }
+        if !charging { change = -change }
+        guard seconds >= minimum, change > 0 else { return nil }
+        return change / seconds * 3600
+    }
+
+    /// The latest charge in the series, in percent of a full charge: from the charge in mAh
+    /// where there is one, which is what the rates are measured in, or else the displayed percent.
+    public var batteryLevel: Double? {
+        if let i = batteryCharge.lastIndex(where: { $0 != nil }), let charge = batteryCharge[i], let full = batteryFull[i], full > 0 {
+            return charge / full * 100
+        }
+        return batteryPercent.compactMap { $0 }.last
+    }
+
+    /// Whether the Mac was on the charger at the last reading in the series.
+    public var endsOnAC: Bool? { onAC.last { $0 != nil } ?? nil }
+
+    /// How long from the latest charge in the series, in seconds, until the battery is full at
+    /// the rate it charged in the series. (How long a charge lasts is `BatteryForecast`'s to say.)
+    public var chargeRemaining: Double? {
+        guard let rate = batteryRate(charging: true), let percent = batteryLevel else { return nil }
+        return max(0, 100 - percent) / rate * 3600
+    }
 }

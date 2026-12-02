@@ -22,7 +22,7 @@ struct DetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             // The title and the controls sit in the window's title bar, above this.
-            DetailTiles(series: model.series)
+            DetailTiles(series: model.series, forecast: model.forecast)
                 .padding(.horizontal, DetailMetrics.padding)
                 .padding(.top, DetailMetrics.titleBarHeight + 4)
                 .padding(.bottom, 10)

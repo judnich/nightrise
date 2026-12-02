@@ -210,6 +210,9 @@ final class AwakeController: ObservableObject {
         power.objectWillChange
             .sink { [weak self] _ in DispatchQueue.main.async { self?.powerSourceUpdated() } }
             .store(in: &cancellables)
+        activity.$batteryOutlook.dropFirst()
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.objectWillChange.send() } }
+            .store(in: &cancellables)
         if persistSession { startWatching() } else { activity.loadDemo() }
 
         // Always resume whatever was running when Nightrise last quit, crashed or lost power: the
@@ -536,6 +539,20 @@ final class AwakeController: ObservableObject {
         guard isActive, batteryCutoffPercent > 0, !power.isOnACPower,
               let pct = power.batteryPercent else { return false }
         return pct < batteryCutoffPercent + Self.batteryWarningMargin
+    }
+
+    /// How long the battery is expected to keep a session going, in seconds: down to the cutoff,
+    /// or to where the Mac hibernates, at the rate `BatteryForecast` expects.
+    var batteryLasts: TimeInterval? {
+        guard isActive, !power.isOnACPower, let pct = power.batteryPercent, let outlook = activity.batteryOutlook else { return nil }
+        let floor = max(Double(batteryCutoffPercent), BatteryForecast.floor)
+        return max(0, (outlook.level ?? Double(pct)) - floor) / outlook.drain * 3600
+    }
+
+    /// How long the battery is expected to last, when that is less than the timer has left.
+    var batteryEndsFirst: TimeInterval? {
+        guard let remaining, let lasts = batteryLasts, lasts < remaining else { return nil }
+        return lasts
     }
 
     /// Nightrise only changes a system setting when it can record the change first. Debug

@@ -165,11 +165,14 @@ enum DeadlineColor {
     /// How long before the end the shift begins.
     static let window: TimeInterval = 30 * 60
 
+    /// The time left at which the shift reaches orange.
+    static let orangeAt: TimeInterval = 10 * 60
+
     private static let red = NSColor(srgbRed: 0.93, green: 0.22, blue: 0.18, alpha: 1)
     private static let stops: [(remaining: TimeInterval, color: NSColor?)] = [
         (30 * 60, nil),                                                         // still the usual color
         (15 * 60, NSColor(srgbRed: 0.99, green: 0.82, blue: 0.25, alpha: 1)),   // yellow
-        (10 * 60, NSColor(srgbRed: 1.00, green: 0.50, blue: 0.06, alpha: 1)),   // orange
+        (orangeAt, NSColor(srgbRed: 1.00, green: 0.50, blue: 0.06, alpha: 1)),   // orange
         (5 * 60, red),                                                          // fully red
         (0, red),                                                               // and red to the end
     ]

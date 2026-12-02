@@ -41,7 +41,10 @@ struct MainPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
-            if controller.nearBatteryCutoff { batteryWarning }
+            if controller.nearBatteryCutoff {
+                batteryWarning("Battery at \(controller.power.batteryPercent ?? 0)%",
+                               "Stay Awake turns off below \(controller.batteryCutoffPercent)% and your Mac can sleep. Plug in to keep it going.")
+            }
             // Only this section changes when toggling, with a crossfade. An indefinite session
             // shows the same picker as Off (picking one sets that limit from now). A timed
             // session shows the timer, which is a little shorter, so the panel resizes with it.
@@ -64,16 +67,16 @@ struct MainPage: View {
         .padding(16)
     }
 
-    private var batteryWarning: some View {
+    private func batteryWarning(_ title: String, _ message: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "battery.25percent")
                 .font(.system(size: 15))
                 .foregroundStyle(.orange)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Battery at \(controller.power.batteryPercent ?? 0)%")
+                Text(title)
                     .font(.system(size: 12, weight: .semibold))
-                Text("Stay Awake turns off below \(controller.batteryCutoffPercent)% and your Mac can sleep. Plug in to keep it going.")
+                Text(message)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -201,6 +204,17 @@ struct MainPage: View {
             // popup is a little shorter during a timed session.
             progressRow
                 .frame(height: 13, alignment: .top)
+            if !controller.nearBatteryCutoff, let lasts = controller.batteryEndsFirst {
+                let cutoff = controller.batteryCutoffPercent
+                batteryWarning("Battery may only last \(lasts.compactString)",
+                               cutoff > 0
+                                   ? "Battery is projected (based on recent use) to reach \(cutoff)% and turn Stay Awake off before the timer ends. Plug in to prevent this."
+                                   : "Battery is projected (based on recent use) to run out before the timer ends. Plug in to prevent this.")
+                    // The bar's row has empty space under the bar; pull the box up so the gap
+                    // above it matches the one below.
+                    .padding(.top, -3)
+                    .padding(.bottom, 4)
+            }
             VStack(spacing: 6) {
                 ForEach(extendRows.indices, id: \.self) { row in
                     HStack(spacing: 6) {

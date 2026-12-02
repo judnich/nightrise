@@ -27,7 +27,10 @@ final class DetailModel: ObservableObject {
     private(set) var revision = 0
     /// The part of `current` in view, for the summary tiles and the readouts. It follows the
     /// view a few times a second, where the plots follow it every frame.
-    @Published private(set) var series = DetailSeries()
+    @Published private(set) var series = DetailSeries() { didSet { refreshForecast() } }
+    /// The battery outlook as of the end of the range in view.
+    @Published private(set) var forecast: BatteryForecast.Outlook?
+    private var forecastTime = 0.0
     /// The lanes folded down to their title.
     @Published private(set) var collapsed: Set<DetailLane>
     /// How much taller the window would have to be to show every lane at its normal height,
@@ -66,6 +69,17 @@ final class DetailModel: ObservableObject {
     init(store: ActivityStore) {
         self.store = store
         collapsed = Set((UserDefaults.standard.stringArray(forKey: Self.collapsedKey) ?? []).compactMap(DetailLane.init(rawValue:)))
+    }
+
+    /// Works the outlook out again once the view's end has moved on by half a minute.
+    private func refreshForecast() {
+        let time = min(series.end, Date().timeIntervalSince1970)
+        guard abs(time - forecastTime) >= 30 else { return }
+        forecastTime = time
+        store.loadForecast(asOf: time) { [weak self] outlook in
+            guard let self, self.forecastTime == time else { return }
+            if self.forecast != outlook { self.forecast = outlook }
+        }
     }
 
     var isLive: Bool { end == nil }

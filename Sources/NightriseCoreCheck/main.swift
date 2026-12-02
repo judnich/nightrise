@@ -689,6 +689,62 @@ test("detail: every signal for a range, one value per column") {
     expect(mixed.powerSources(0)! == (0, 60) && mixed.powerSources(1)! == (60, 0) && mixed.powerSources(3)! == (60, 0),
            "one source takes the whole draw, however its own reading differs")
     expect(mixed.powerSources(2)! == (30, 30), "both sources share the draw in proportion to their readings")
+    // A reading a minute: an hour on battery losing 10%, half an hour charging, then on battery again.
+    var drain = DetailSeries()
+    drain.bucket = 60; drain.count = 121
+    drain.recorded = [Bool](repeating: true, count: 121)
+    drain.onAC = (0..<121).map { $0 > 60 && $0 < 90 }
+    drain.batteryFull = [Double?](repeating: 5000, count: 121)
+    drain.batteryCharge = (0..<121).map { (i: Int) -> Double? in
+        let minutes = Double(i)
+        if i <= 60 { return 4000 - minutes * 500 / 60 }
+        if i < 90 { return 3500 + (minutes - 60) * 20 }
+        return 4080 - (minutes - 90) * 500 / 60
+    }
+    drain.batteryPercent = drain.batteryCharge.map { $0.map { ($0 / 50).rounded() } }
+    drain.batteryCurrent = drain.onAC.map { $0 == true ? 2 : -1 }
+    expect(abs((drain.batteryRate(charging: false) ?? 0) - 10) < 0.01, "the drain rate counts only the time on battery (got \(drain.batteryRate(charging: false) ?? -1))")
+    expect(abs((drain.batteryRate(charging: true) ?? 0) - 24) < 0.01, "the charge rate counts only the time on the charger")
+    let charged = drain.slice(start: 0, end: 80 * 60)
+    expect(charged.endsOnAC == true && abs((charged.chargeRemaining ?? 0) - 22.4 / 24 * 3600) < 60, "a series that ends on the charger counts up to full")
+    var mislabeled = drain
+    mislabeled.onAC = [Bool?](repeating: false, count: 121)
+    expect(abs((mislabeled.batteryRate(charging: false) ?? 0) - 10) < 0.01, "readings taken while charge flows in are never drain evidence")
+    mislabeled.onAC = [Bool?](repeating: true, count: 121)
+    expect(abs((mislabeled.batteryRate(charging: true) ?? 0) - 24) < 0.01, "nor are readings taken while it flows out charge evidence")
+    // The forecast: a reading counts by what the Mac was doing and how long ago.
+    func reading(_ watts: Double, age: Double = 0, session: Bool = true, onAC: Bool? = false) -> BatteryForecast.Reading {
+        .init(age: age, watts: watts, session: session, onAC: onAC)
+    }
+    let w = { BatteryForecast.weight(of: $0) }
+    expect(w(reading(1)) > w(reading(1, onAC: true)) && w(reading(1, onAC: true)) > w(reading(1, session: false))
+           && w(reading(1, session: false)) > w(reading(1, session: false, onAC: true)), "a session counts above none, and battery above the charger")
+    expect(w(reading(1, age: 2 * 3600)) == 0.25 && w(reading(1, age: 6 * 3600)) == 0.0625, "older readings count for less, gently")
+    expect(BatteryForecast.watts(from: (0..<4).map { _ in reading(20) }) == nil, "a few readings are nothing to go by")
+    expect(BatteryForecast.watts(from: (0..<5).map { _ in reading(20) } + [reading(-40)]) == 20, "a negative draw is a glitch")
+    let mixed10 = (0..<10).map { _ in reading(10) } + (0..<10).map { _ in reading(50, session: false, onAC: true) }
+    expect(abs((BatteryForecast.watts(from: mixed10) ?? 0) - (10 + 50 * 0.1) / 1.1) < 1e-9, "the average leans toward the readings that count most")
+    var timed = brief4()
+    func brief4() -> DetailSeries {
+        // Readings 55 seconds apart land in neighboring columns; the rate goes by their own times.
+        var s = DetailSeries()
+        s.bucket = 60; s.count = 8
+        s.recorded = [Bool](repeating: true, count: 8); s.onAC = [Bool?](repeating: false, count: 8)
+        s.batteryPercent = [Double?](repeating: 50, count: 8); s.batteryFull = [Double?](repeating: 6000, count: 8)
+        s.batteryCurrent = [Double?](repeating: -1, count: 8)
+        s.batteryCharge = (0..<8).map { 3000 - Double($0) * 55 }
+        s.batteryTime = (0..<8).map { Double($0) * 55 }
+        return s
+    }
+    expect(abs((timed.batteryRate(charging: false) ?? 0) - 60) < 0.01, "elapsed time is the readings' own, not the columns'")
+    timed.batteryTime = (0..<8).map { Double($0) * 40 }
+    expect(timed.batteryRate(charging: false) == nil, "so seven readings 40 seconds apart are under five minutes")
+    let brief = drain.slice(start: 0, end: 4 * 60)
+    expect(brief.batteryRate(charging: false) == nil, "under five minutes on battery is no evidence")
+    drain.batteryCharge = [Double?](repeating: nil, count: 121)
+    expect(abs((drain.batteryRate(charging: false) ?? 0) - 10) < 0.7, "whole percents do when there is no charge in mAh")
+    drain.onAC = [Bool?](repeating: true, count: 121)
+    expect(drain.batteryRate(charging: false) == nil, "no drain estimate without time on battery")
     var sparse = DetailSeries()
     sparse.bucket = 5; sparse.count = 40
     sparse.recorded = (0..<40).map { [0, 2, 3, 38].contains($0) }
