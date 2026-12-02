@@ -763,6 +763,9 @@ final class AwakeController: ObservableObject {
             journal.context = { [weak self] in
                 MainActor.assumeIsolated { self?.journalContext ?? Journal.Context() }
             }
+            journal.onEvent = {
+                DistributedNotificationCenter.default().postNotificationName(UtilizationApp.eventNotification, object: nil, userInfo: nil, deliverImmediately: true)
+            }
             journal.onError = { [weak self] message in
                 DispatchQueue.main.async { MainActor.assumeIsolated { self?.journalError = message } }
             }
@@ -885,6 +888,7 @@ final class AwakeController: ObservableObject {
             lastOnAC = power.isOnACPower
             journal?.log(.init("power-source", detail: power.isOnACPower ? "charger" : "battery"))
             if power.isOnACPower { logAdapter() }
+            activity.powerSourceChanged(onAC: power.isOnACPower)
             reevaluate("power-source")
         } else {
             reevaluate()

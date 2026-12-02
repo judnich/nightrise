@@ -10,6 +10,9 @@ final class UtilizationApp: NSObject, NSApplicationDelegate {
     nonisolated static let mainBundleID = "com.judnich.nightrise"
     nonisolated static let bundleID = "com.judnich.nightrise.utilization"
     nonisolated static var isCurrentProcess: Bool { Bundle.main.bundleIdentifier == bundleID }
+    /// Posted by Nightrise each time it records an event (the power source changing, a session
+    /// starting, the lid closing), so that an open window shows it at once.
+    nonisolated static let eventNotification = Notification.Name("com.judnich.nightrise.event")
 
     private var window: DetailWindowController?
     private static let delegate = UtilizationApp()

@@ -7,6 +7,12 @@ struct DetailTiles: View {
     let series: DetailSeries
     /// The battery outlook as of the end of the range.
     let forecast: BatteryForecast.Outlook?
+    /// Whether the Mac is on the charger right now, when the range runs up to the present.
+    let liveOnAC: Bool?
+
+    /// Whether the range ends on the charger: as of this moment when it ends now, which the
+    /// readings in the journal are a few seconds behind.
+    private var onAC: Bool? { liveOnAC ?? series.endsOnAC }
 
     var body: some View {
         let s = series
@@ -30,7 +36,7 @@ struct DetailTiles: View {
             ])
             tile("Battery", "battery.75percent", PlotColor.charger, batteryLevels, [
                 ("Health", health),
-                (s.endsOnAC == true ? "Charged ETA" : "Dead ETA", timeLeft),
+                (onAC == true ? "Charged ETA" : "Dead ETA", timeLeft),
             ])
             .help(batteryHelp)
             tile("Kept awake", "cup.and.saucer", PlotColor.session, DetailFormat.duration(s.seconds(on: s.session)), [
@@ -106,7 +112,7 @@ struct DetailTiles: View {
     /// Mac hibernates, at the rate the forecast expects.
     private var timeLeft: String {
         let seconds: Double?
-        if series.endsOnAC == true {
+        if onAC == true {
             seconds = series.chargeRemaining
         } else if let forecast, let level = series.batteryLevel ?? forecast.level {
             seconds = max(0, level - BatteryForecast.floor) / forecast.drain * 3600
@@ -116,7 +122,7 @@ struct DetailTiles: View {
         return seconds.map { "≈ \(DetailFormat.duration($0))" } ?? "–"
     }
     private var batteryHelp: String {
-        if series.endsOnAC == true {
+        if onAC == true {
             guard let rate = series.batteryRate(charging: true) else { return "" }
             return String(format: "Charging %.1f%% an hour on the charger in this range. The estimate is the time until the battery is full at that rate.", rate)
         }
