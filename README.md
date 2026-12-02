@@ -39,6 +39,7 @@ download yet, and the app is signed for the Mac that builds it.
 - Switching it off and on again resumes the same end time
 - The menu bar cup steams while a session is running and shows a countdown, which turns yellow,
   orange and red over the last half hour
+- Warns when the battery is projected to run out before the timer does, going by recent power use
 
 **System Utilization**
 
@@ -46,6 +47,7 @@ download yet, and the app is signed for the Mac that builds it.
 - Shows when the lid was closed, when a session was running, and the power mode
 - Opens on the last hour, with pinch to zoom and scroll to go back in time
 - Hover to read the values at that time
+- Estimates how long until the battery is flat or fully charged
 - Click the System Utilization header to hide or show the plot
 - Click the plot to open a full window with more detail: user and system CPU time, a heat map of
   every core, memory paging, traffic by interface, power drawn from the adapter and the battery,

@@ -138,6 +138,35 @@ final class ActivityStore: ObservableObject {
         // While the detail window is open readings are written as they are taken, so that what
         // it reads from the journal is never a minute behind.
         if result.minute || detailOpen { flush() }
+        // On the charger there is nothing to project. On battery the outlook is brought up to
+        // date each minute, and at once when the charger comes off.
+        if ctx.onAC != false {
+            if batteryOutlook != nil { batteryOutlook = nil }
+        } else if result.minute || wasOnAC != false {
+            refreshBatteryOutlook()
+        }
+        wasOnAC = ctx.onAC
+    }
+
+    /// How fast the battery is expected to run down (see `BatteryForecast`). Nil on the
+    /// charger, and when the journal has too little to go by.
+    @Published private(set) var batteryOutlook: BatteryForecast.Outlook?
+    private var wasOnAC: Bool?
+
+    private func refreshBatteryOutlook() {
+        loadForecast(asOf: Date().timeIntervalSince1970) { [weak self] outlook in
+            if self?.batteryOutlook != outlook { self?.batteryOutlook = outlook }
+        }
+    }
+
+    /// The battery outlook as of a moment, worked out from the journal off the main thread.
+    /// Delivered on the main thread.
+    func loadForecast(asOf time: Double, completion: @escaping (BatteryForecast.Outlook?) -> Void) {
+        guard let journal else { completion(nil); return }
+        queue.async {
+            let outlook = BatteryForecast.outlook(journal: journal, now: time)
+            DispatchQueue.main.async { completion(outlook) }
+        }
     }
 
     private func append(_ row: ActivityRow) {

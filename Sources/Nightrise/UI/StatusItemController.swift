@@ -197,7 +197,11 @@ final class StatusItemController: NSObject {
 
     /// A timed session nearing its end: the item shifts continuously from its usual color to
     /// yellow, orange and red over the last half hour (see `DeadlineColor`).
+    ///
+    /// While the battery is expected to run out before the timer does, the item is at least the
+    /// warning's orange: it keeps that color until the deadline color has moved past it toward red.
     private var timeoutTint: NSColor? {
+        if controller.batteryEndsFirst != nil, (controller.remaining ?? 0) > DeadlineColor.orangeAt { return .systemOrange }
         let dark = statusItem.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return DeadlineColor.tint(remaining: controller.remaining, from: dark ? .white : .black)
     }

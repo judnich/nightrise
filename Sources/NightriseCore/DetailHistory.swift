@@ -45,8 +45,10 @@ public struct DetailSeries {
     // Battery: the displayed percent, charge in mAh, volts, and amps (negative while discharging).
     public var batteryPercent: [Double?] = [], batteryCharge: [Double?] = [], batteryFull: [Double?] = []
     public var batteryVoltage: [Double?] = [], batteryCurrent: [Double?] = []
-    /// The latest design capacity and cycle count in the range.
-    public var batteryDesign: Double?, batteryCycles: Int?
+    /// When each column's battery reading was taken.
+    public var batteryTime: [Double?] = []
+    /// The latest design capacity in the range.
+    public var batteryDesign: Double?
 
     // System.
     public var load1: [Double?] = [], load5: [Double?] = [], load15: [Double?] = []
@@ -120,7 +122,7 @@ public struct DetailSeries {
         s.interfaceIn = interfaceIn.mapValues(cut); s.interfaceOut = interfaceOut.mapValues(cut)
         s.systemLoad = cut(systemLoad); s.powerIn = cut(powerIn); s.voltageIn = cut(voltageIn); s.currentIn = cut(currentIn)
         s.batteryPercent = cut(batteryPercent); s.batteryCharge = cut(batteryCharge); s.batteryFull = cut(batteryFull)
-        s.batteryVoltage = cut(batteryVoltage); s.batteryCurrent = cut(batteryCurrent)
+        s.batteryVoltage = cut(batteryVoltage); s.batteryCurrent = cut(batteryCurrent); s.batteryTime = cut(batteryTime)
         s.load1 = cut(load1); s.load5 = cut(load5); s.load15 = cut(load15)
         s.onAC = cut(onAC); s.lidClosed = cut(lidClosed); s.session = cut(session)
         s.powerMode = cut(powerMode); s.thermal = cut(thermal)
@@ -191,7 +193,7 @@ public enum DetailHistory {
         s.netIn = empty(); s.netOut = empty(); s.netErrors = empty()
         s.systemLoad = empty(); s.powerIn = empty(); s.voltageIn = empty(); s.currentIn = empty()
         s.batteryPercent = empty(); s.batteryCharge = empty(); s.batteryFull = empty()
-        s.batteryVoltage = empty(); s.batteryCurrent = empty()
+        s.batteryVoltage = empty(); s.batteryCurrent = empty(); s.batteryTime = empty()
         s.load1 = empty(); s.load5 = empty(); s.load15 = empty()
         s.onAC = empty(); s.lidClosed = empty(); s.session = empty(); s.powerMode = empty(); s.thermal = empty()
 
@@ -289,12 +291,12 @@ public enum DetailHistory {
             s.systemLoad[i] = r[1].double.map { $0 / 1000 }; s.powerIn[i] = r[2].double.map { $0 / 1000 }
             s.voltageIn[i] = r[3].double.map { $0 / 1000 }; s.currentIn[i] = r[4].double.map { $0 / 1000 }
         }
-        for row in last("battery", "percent, raw_current_capacity, raw_max_capacity, voltage, amperage, design_capacity, cycle_count") where row.b >= 0 && row.b < n {
+        for row in last("battery", "percent, raw_current_capacity, raw_max_capacity, voltage, amperage, design_capacity") where row.b >= 0 && row.b < n {
             let v = row.v.map(\.double)
             s.batteryPercent[row.b] = v[0]; s.batteryCharge[row.b] = v[1]; s.batteryFull[row.b] = v[2]
             s.batteryVoltage[row.b] = v[3].map { $0 / 1000 }; s.batteryCurrent[row.b] = v[4].map { $0 / 1000 }
+            s.batteryTime[row.b] = row.ts
             if let design = v[5] { s.batteryDesign = design }
-            if let cycles = row.v[6].int { s.batteryCycles = cycles }
         }
         for row in last("system", "swap_used, mem_pressure, load1, load5, load15") where row.b >= 0 && row.b < n {
             s.swapUsed[row.b] = row.v[0].double; s.pressure[row.b] = row.v[1].int
