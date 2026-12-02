@@ -208,8 +208,8 @@ struct MainPage: View {
                 let cutoff = controller.batteryCutoffPercent
                 batteryWarning("Battery may only last \(lasts.compactString)",
                                cutoff > 0
-                                   ? "Battery is projected (based on recent use) to reach \(cutoff)% and turn Stay Awake off before the timer ends. Plug in to prevent this."
-                                   : "Battery is projected (based on recent use) to run out before the timer ends. Plug in to prevent this.")
+                                   ? "Battery is projected to reach \(cutoff)% and turn Stay Awake off before the timer ends. Plug in to prevent this."
+                                   : "Battery is projected to run out before the timer ends. Plug in to prevent this.")
                     // The bar's row has empty space under the bar; pull the box up so the gap
                     // above it matches the one below.
                     .padding(.top, -3)

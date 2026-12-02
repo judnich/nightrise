@@ -370,9 +370,14 @@ public final class Journal: @unchecked Sendable {
     /// crash must not lose (an intent to change a system setting). Plain history can wait for
     /// the next durable write.
     public func log(_ e: Event, durable: Bool = false) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         transaction(durable: durable) { insert(e) }
+        lock.unlock()
+        onEvent?()
     }
+
+    /// Called after each event is appended, on the thread that logged it.
+    public var onEvent: (() -> Void)?
 
     /// A date as ISO 8601 text with the local UTC offset, e.g. 2026-12-01T11:27:33-08:00.
     public static func timestamp(_ date: Date) -> String {

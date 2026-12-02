@@ -27,7 +27,12 @@ final class DetailModel: ObservableObject {
     private(set) var revision = 0
     /// The part of `current` in view, for the summary tiles and the readouts. It follows the
     /// view a few times a second, where the plots follow it every frame.
-    @Published private(set) var series = DetailSeries() { didSet { refreshForecast() } }
+    @Published private(set) var series = DetailSeries() { didSet { refreshForecast(); syncPowerSource() } }
+    /// Whether the Mac is on the charger right now, while the view follows the present. Nil when
+    /// it shows the past, where the readings in view say.
+    @Published private(set) var liveOnAC: Bool?
+    private let power = PowerMonitor()
+    private var observers: [Any] = []
     /// The battery outlook as of the end of the range in view.
     @Published private(set) var forecast: BatteryForecast.Outlook?
     private var forecastTime = 0.0
@@ -69,6 +74,34 @@ final class DetailModel: ObservableObject {
     init(store: ActivityStore) {
         self.store = store
         collapsed = Set((UserDefaults.standard.stringArray(forKey: Self.collapsedKey) ?? []).compactMap(DetailLane.init(rawValue:)))
+        // Something happened (the charger went on or off, a session started, the lid closed):
+        // show it now, not when the next read happens to come round.
+        observers.append(power.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.eventHappened() } }
+        })
+        observers.append(DistributedNotificationCenter.default().addObserver(forName: UtilizationApp.eventNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.eventHappened() }
+        })
+    }
+
+    private let afterEvent = Debounce()
+
+    private func eventHappened() {
+        syncPowerSource()
+        guard visible, isLive, !occluded else { return }
+        forecastTime = 0
+        reload()
+        // Once more when the first reading taken after the event has been written.
+        afterEvent.schedule(after: 6) { [weak self] in
+            guard let self, self.visible, self.isLive, !self.occluded else { return }
+            self.forecastTime = 0
+            self.reload()
+        }
+    }
+
+    private func syncPowerSource() {
+        let now: Bool? = isLive && power.hasBattery ? power.isOnACPower : nil
+        if liveOnAC != now { liveOnAC = now }
     }
 
     /// Works the outlook out again once the view's end has moved on by half a minute.
