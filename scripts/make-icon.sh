@@ -4,5 +4,6 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/toolchain.sh"
 scripts/swift-build.sh --product Nightrise
 "$(swift build --show-bin-path)/Nightrise" --write-icon "$ROOT/Resources/AppIcon.icns"

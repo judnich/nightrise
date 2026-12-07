@@ -3,6 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source scripts/toolchain.sh
 # The build is only worth showing when it fails.
 if ! log="$(scripts/swift-build.sh --product NightriseCoreCheck 2>&1)"; then
     echo "$log" >&2
