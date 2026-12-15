@@ -7,6 +7,7 @@ struct InterfaceCounters {
         var received = 0.0, sent = 0.0
         /// Receive and send errors plus dropped packets, where the caller reads them.
         var errors = 0.0
+        var start: Double?   // nil for legacy route counters
     }
 
     var boot: Data?
@@ -23,19 +24,18 @@ struct InterfaceCounters {
     }
 
     /// What each interface counted since `before`, and the sum over all of them. Nil when that
-    /// can't be known: a different boot, a set that isn't complete, or a byte counter that went
-    /// backward. An interface that wasn't there before has nothing to compare with and is left
-    /// out.
+    /// can't be known. Skip interfaces that appeared, reset or changed counter sources.
     func change(since before: InterfaceCounters) -> (total: Counter, interfaces: [String: Counter])? {
         guard boot == before.boot, complete, before.complete else { return nil }
         var total = Counter(), interfaces: [String: Counter] = [:]
         for (name, now) in counters {
             guard let was = before.counters[name] else { continue }
-            guard now.received >= was.received, now.sent >= was.sent else { return nil }
+            guard now.start == was.start, now.received >= was.received, now.sent >= was.sent else { continue }
             let change = Counter(received: now.received - was.received, sent: now.sent - was.sent, errors: max(0, now.errors - was.errors))
             interfaces[name] = change
             total.received += change.received; total.sent += change.sent; total.errors += change.errors
         }
+        guard !interfaces.isEmpty else { return nil }
         return (total, interfaces)
     }
 }
@@ -92,12 +92,12 @@ public enum ActivityHistory {
         // Network rows grouped by the moment they were written.
         var network: [Double: (boot: Data?, snapshot: Bool, rows: [(name: String, counter: InterfaceCounters.Counter)])] = [:]
         let lead = from - snapshotLead
-        for r in journal.select("SELECT ts, boot_id, snapshot, name, ibytes, obytes FROM network WHERE ts >= ? AND ts < ? AND type IN \(physicalTypes) ORDER BY id",
+        for r in journal.select("SELECT ts, boot_id, snapshot, name, ibytes, obytes, \(journal.counterStartSQL) FROM network WHERE ts >= ? AND ts < ? AND type IN \(physicalTypes) ORDER BY id",
                                 [.real(lead), .real(end)]) {
             guard let ts = r[0].double, let name = r[3].string else { continue }
             var group = network[ts] ?? (r[1].data, false, [])
             if r[2].int == 1 { group.snapshot = true }
-            group.rows.append((name, .init(received: r[4].double ?? 0, sent: r[5].double ?? 0)))
+            group.rows.append((name, .init(received: r[4].double ?? 0, sent: r[5].double ?? 0, start: r[6].double)))
             network[ts] = group
         }
         // Snapshots whose physical interfaces were all filtered out still count as snapshots.
@@ -229,14 +229,14 @@ public enum ActivityHistory {
         typealias Snapshot = (ts: Double, counters: InterfaceCounters)
         var snapshots: [Int: (first: Snapshot, last: Snapshot)] = [:]
         for r in journal.select("""
-            SELECT CAST(ts / ?2 AS INTEGER) AS b, ts, boot_id, name, ibytes, obytes FROM network
+            SELECT CAST(ts / ?2 AS INTEGER) AS b, ts, boot_id, name, ibytes, obytes, \(journal.counterStartSQL) FROM network
             WHERE snapshot = 1 AND type IN \(physicalTypes) AND ts IN (
                 SELECT MIN(ts) FROM network WHERE snapshot = 1 AND ts >= ?1 AND ts < ?3 GROUP BY CAST(ts / ?2 AS INTEGER)
                 UNION SELECT MAX(ts) FROM network WHERE snapshot = 1 AND ts >= ?1 AND ts < ?3 GROUP BY CAST(ts / ?2 AS INTEGER))
             ORDER BY id
             """, args) {
             guard let b = r[0].int, let ts = r[1].double, let name = r[3].string else { continue }
-            let counter = InterfaceCounters.Counter(received: r[4].double ?? 0, sent: r[5].double ?? 0)
+            let counter = InterfaceCounters.Counter(received: r[4].double ?? 0, sent: r[5].double ?? 0, start: r[6].double)
             let alone: Snapshot = (ts, InterfaceCounters(boot: r[2].data, counters: [name: counter], complete: true))
             if snapshots[b] == nil {
                 snapshots[b] = (alone, alone)

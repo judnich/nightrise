@@ -91,6 +91,9 @@ public struct NetworkInterface: Equatable {
 
     public init(name: String, type: Int, values: [UInt64]) { self.name = name; self.type = type; self.values = values }
 
+    // The kernel's last interface state change, in microseconds.
+    package var lastChange: Int64 = 0
+
     public var bytesIn: UInt64 { values[0] }
     public var bytesOut: UInt64 { values[1] }
 
@@ -125,7 +128,8 @@ public final class ActivitySampler {
     private var rowStart: Double?
     private var lastRowTime: Double?
     private var lastMinute: Double = 0
-    private var lastInterfaces: [String: NetworkInterface] = [:]
+    private var lastInterfaces: [String: (reading: NetworkInterface, start: Double)] = [:]
+    package var readInterfaces = ActivitySampler.networkInterfaces
     private var pending: [Journal.Row] = []
 
     /// The once-a-minute readings are due this long after the last ones.
@@ -191,27 +195,39 @@ public final class ActivitySampler {
 
         // Network: an interface is written when anything about it changed since the last look,
         // and every interface is written on the minute, marked as a snapshot.
-        let interfaces = Self.networkInterfaces()
+        let interfaces = readInterfaces()
+        var current: [String: (reading: NetworkInterface, start: Double)] = [:]
+        // A snapshot also tells history when an interface disappears.
+        let snapshot = minute || lastInterfaces.isEmpty || !Set(lastInterfaces.keys).isSubset(of: interfaces.map(\.name))
         var received: UInt64 = 0, sent: UInt64 = 0, comparable = false
         for interface in interfaces {
-            let before = lastInterfaces[interface.name]
-            if minute || before != interface {
+            let previous = lastInterfaces[interface.name]
+            let start: Double
+            if let (before, since) = previous, before.type == interface.type, before.lastChange == interface.lastChange,
+               interface.bytesIn >= before.bytesIn, interface.bytesOut >= before.bytesOut {
+                start = since
+                if interface.isPhysical {
+                    received += interface.bytesIn - before.bytesIn
+                    sent += interface.bytesOut - before.bytesOut
+                    comparable = true
+                }
+            } else {
+                // Never infer a wrap from a decrease. Keep the boundary even in minute snapshots.
+                start = t
+            }
+            current[interface.name] = (interface, start)
+            if snapshot || previous?.reading != interface {
                 var cols: [String: Journal.Value] = ["ts": .real(t), "name": .text(interface.name),
-                                                     "type": .int(Int64(interface.type)), "snapshot": .int(minute ? 1 : 0)]
+                                                     "type": .int(Int64(interface.type)), "snapshot": .int(snapshot ? 1 : 0),
+                                                     "counter_start": .real(start)]
                 for (name, value) in zip(Journal.networkColumns, interface.values) { cols[name] = .int(Int64(clamping: value)) }
                 pending.append(.init("network", cols))
-            }
-            if interface.isPhysical, let before, before.type == interface.type,
-               interface.bytesIn >= before.bytesIn, interface.bytesOut >= before.bytesOut {
-                received += interface.bytesIn - before.bytesIn
-                sent += interface.bytesOut - before.bytesOut
-                comparable = true
             }
         }
         if comparable, let last = lastRowTime, t > last {
             row.netIn = Double(received); row.netOut = Double(sent); row.netSeconds = t - last
         }
-        lastInterfaces = Dictionary(interfaces.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        lastInterfaces = current
 
         if minute {
             lastMinute = t
@@ -361,32 +377,27 @@ public final class ActivitySampler {
 
     /// Every network interface except loopback, with its counters since boot.
     static func networkInterfaces() -> [NetworkInterface] {
-        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        // NET_RT_IFLIST2 can return only the low 32 bits rounded down to KiB,
+        // even though its if_data64 fields are eight bytes wide (macOS 27.3).
+        var mib: [Int32] = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0, IFDATA_GENERAL]
+        let stride = MemoryLayout<ifmibdata>.stride
         var size = 0
-        guard sysctl(&mib, 6, nil, &size, nil, 0) == 0, size > 0 else { return [] }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 6, &buffer, &size, nil, 0) == 0 else { return [] }
-        var out: [NetworkInterface] = []
-        var offset = 0
-        buffer.withUnsafeBytes { raw in
-            while offset + MemoryLayout<if_msghdr>.size <= size {
-                let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
-                guard header.ifm_msglen > 0 else { break }
-                if Int32(header.ifm_type) == RTM_IFINFO2, offset + MemoryLayout<if_msghdr2>.size <= size {
-                    let info = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
-                    let d = info.ifm_data
-                    var nameBuffer = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-                    if d.ifi_type != UInt8(IFT_LOOP), if_indextoname(UInt32(info.ifm_index), &nameBuffer) != nil {
-                        out.append(NetworkInterface(name: String(cString: nameBuffer), type: Int(d.ifi_type), values: [
-                            d.ifi_ibytes, d.ifi_obytes, d.ifi_ipackets, d.ifi_opackets, d.ifi_ierrors, d.ifi_oerrors,
-                            d.ifi_iqdrops, d.ifi_imcasts, d.ifi_omcasts, d.ifi_collisions, d.ifi_noproto,
-                            d.ifi_baudrate, UInt64(d.ifi_mtu), UInt64(UInt32(bitPattern: info.ifm_flags)),
-                        ]))
-                    }
-                }
-                offset += Int(header.ifm_msglen)
+        guard sysctl(&mib, 6, nil, &size, nil, 0) == 0, size > 0, size % stride == 0 else { return [] }
+        var records = Array(repeating: ifmibdata(), count: size / stride)
+        guard sysctl(&mib, 6, &records, &size, nil, 0) == 0, size % stride == 0 else { return [] }
+        return records.prefix(size / stride).compactMap { record in
+            let d = record.ifmd_data
+            let name = withUnsafeBytes(of: record.ifmd_name) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
             }
+            guard !name.isEmpty, d.ifi_type != UInt8(IFT_LOOP) else { return nil }
+            var interface = NetworkInterface(name: name, type: Int(d.ifi_type), values: [
+                d.ifi_ibytes, d.ifi_obytes, d.ifi_ipackets, d.ifi_opackets, d.ifi_ierrors, d.ifi_oerrors,
+                d.ifi_iqdrops, d.ifi_imcasts, d.ifi_omcasts, d.ifi_collisions, d.ifi_noproto,
+                d.ifi_baudrate, UInt64(d.ifi_mtu), UInt64(record.ifmd_flags),
+            ])
+            interface.lastChange = Int64(d.ifi_lastchange.tv_sec) * 1_000_000 + Int64(d.ifi_lastchange.tv_usec)
+            return interface
         }
-        return out
     }
 }

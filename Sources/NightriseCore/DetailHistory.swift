@@ -338,7 +338,7 @@ public enum DetailHistory {
         let n = s.count, first = s.firstBucket, bucket = s.bucket
         let physical = NetworkInterface.physicalTypesSQL
         func counter(_ r: [Journal.Value]) -> InterfaceCounters.Counter {
-            .init(received: r[4].double ?? 0, sent: r[5].double ?? 0, errors: r[6].double ?? 0)
+            .init(received: r[4].double ?? 0, sent: r[5].double ?? 0, errors: r[6].double ?? 0, start: r[7].double)
         }
         /// The physical interfaces' counters as of some moment in a column.
         typealias Mark = (b: Int, ts: Double, counters: InterfaceCounters)
@@ -346,7 +346,7 @@ public enum DetailHistory {
 
         if bucket >= 60 {
             for r in journal.select("""
-                SELECT CAST(ts / ?2 AS INTEGER), ts, boot_id, name, ibytes, obytes, ierrors + oerrors + iqdrops FROM network
+                SELECT CAST(ts / ?2 AS INTEGER), ts, boot_id, name, ibytes, obytes, ierrors + oerrors + iqdrops, \(journal.counterStartSQL) FROM network
                 WHERE snapshot = 1 AND type IN \(physical) AND ts IN (
                     SELECT MAX(ts) FROM network WHERE snapshot = 1 AND ts >= ?1 AND ts < ?3 GROUP BY CAST(ts / ?2 AS INTEGER))
                 ORDER BY id
@@ -362,7 +362,7 @@ public enum DetailHistory {
             var groups: [(ts: Double, boot: Data?, snapshot: Bool, rows: [(name: String, counter: InterfaceCounters.Counter)])] = []
             let lead: [Journal.Value] = [.real(from - ActivityHistory.snapshotLead), .real(end)]
             for r in journal.select("""
-                SELECT ts, boot_id, snapshot, CASE WHEN type IN \(physical) THEN name END, ibytes, obytes, ierrors + oerrors + iqdrops
+                SELECT ts, boot_id, snapshot, CASE WHEN type IN \(physical) THEN name END, ibytes, obytes, ierrors + oerrors + iqdrops, \(journal.counterStartSQL)
                 FROM network WHERE ts >= ? AND ts < ? AND (snapshot = 1 OR type IN \(physical)) ORDER BY id
                 """, lead) {
                 guard let ts = r[0].double else { continue }

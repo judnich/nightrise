@@ -16,7 +16,8 @@ import SQLite3
 /// A journal can be used from any thread: every use of the database connection takes `lock`.
 /// `context` and `onError` are set once, before the journal is handed to another thread.
 public final class Journal: @unchecked Sendable {
-    public static let schemaVersion: Int32 = 6
+    public static let schemaVersion: Int32 = 7
+    private(set) var counterStartSQL = "counter_start"
 
     public enum JournalError: Error, CustomStringConvertible {
         /// `open` and `exec` carry SQLite's result code and its message.
@@ -94,7 +95,7 @@ public final class Journal: @unchecked Sendable {
     // MARK: Opening
 
     /// Opens (creating if needed) the journal at `url`. A file that SQLite finds damaged, or a
-    /// journal from an older version, is moved aside once and a fresh one started, so neither can
+    /// journal from an unsupported older version, is moved aside once and a fresh one started, so neither can
     /// lock the app out for good. Every other failure is thrown with the file left in place: it
     /// may hold the claims needed to restore settings, and the trouble may pass.
     public static func open(at url: URL) throws -> Journal {
@@ -134,6 +135,7 @@ public final class Journal: @unchecked Sendable {
                 try connect(SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, name: Self.immutableURI(url))
                 version = try queryInt("PRAGMA user_version") ?? 0
             }
+            if version == 6 { counterStartSQL = "NULL"; return }
             guard version == Int64(Self.schemaVersion) else {
                 throw version > Int64(Self.schemaVersion) ? JournalError.newerSchema(version) : JournalError.olderSchema(version)
             }
@@ -190,7 +192,12 @@ public final class Journal: @unchecked Sendable {
             throw JournalError.newerSchema(version)
         }
         guard version < Int64(Self.schemaVersion) else { return }
-        // A journal from an older version isn't upgraded: `open` moves it aside and starts a
+        if version == 6 {
+            // NULL identifies legacy route counters. Preserve every existing row.
+            try exec("BEGIN IMMEDIATE; ALTER TABLE network ADD COLUMN counter_start REAL; PRAGMA user_version=7; COMMIT;")
+            return
+        }
+        // A journal from an earlier version isn't upgraded: `open` moves it aside and starts a
         // fresh one. (Version 0 is a new, empty file.)
         if version >= 1 { throw JournalError.olderSchema(version) }
         try exec(Self.schemaSQL)
@@ -267,7 +274,7 @@ public final class Journal: @unchecked Sendable {
         -- interface is written, with snapshot = 1.
         CREATE TABLE IF NOT EXISTS network(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, boot_id BLOB, name TEXT NOT NULL,
-            type INTEGER, snapshot INTEGER NOT NULL DEFAULT 0, \(ints(networkColumns)));
+            type INTEGER, snapshot INTEGER NOT NULL DEFAULT 0, \(ints(networkColumns)), counter_start REAL);
         CREATE INDEX IF NOT EXISTS network_ts ON network(ts);
         CREATE TABLE IF NOT EXISTS battery(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, boot_id BLOB, update_time INTEGER,

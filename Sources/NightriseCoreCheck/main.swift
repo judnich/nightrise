@@ -603,6 +603,58 @@ func addMoment(_ j: Journal, ts: Double, ticks: [[UInt32]], interfaces: [(String
     j.addRows(rows)
 }
 
+test("network: native counters cross one or several 4 GiB boundaries without wrapping") {
+    let j = openJournal(freshJournalURL())
+    let sampler = ActivitySampler()
+    let t = 1_800_000_000.0
+    let wrap: UInt64 = 1 << 32
+    func sample(_ offset: Double, _ rx: UInt64, _ tx: UInt64, link: Int64 = 1) -> ActivityRow? {
+        var wifi = NetworkInterface(name: "en1", type: 6, values: [rx, tx])
+        wifi.lastChange = link
+        sampler.readInterfaces = { [wifi] in [wifi] }
+        return sampler.tick(now: Date(timeIntervalSince1970: t + offset), context: .init()).row
+    }
+    _ = sample(-5, 0, 0)
+    _ = sample(0, wrap - 7, wrap - 3)
+    let one = sample(5, wrap + 3, wrap + 5)
+    expect(one?.netIn == 10 && one?.netOut == 8, "both directions cross 4 GiB")
+    let many = sample(60, 4 * wrap + 13, 3 * wrap + 15)
+    expect(many?.netIn == Double(3 * wrap + 10) && many?.netOut == Double(2 * wrap + 10), "multiple boundaries between samples")
+    expect(sample(65, 1, 100)?.netIn == nil, "a decrease starts a new baseline")
+    expect(sample(70, 11, 104)?.netIn == 10, "the next interval is usable")
+    expect(sample(75, 8 * wrap, 7 * wrap, link: 2)?.netIn == nil, "a reconnect can increase both counters")
+    _ = sample(120, 8 * wrap + 20, 7 * wrap + 10, link: 2)
+    j.addRows(sampler.takePending())
+    let rows = ActivityHistory.rows(journal: j, start: t, end: t + 180)
+    expect(rows.map(\.netIn) == [nil, 10, many?.netIn, nil, 10, nil, 20], "journal and live deltas agree")
+    let fine = DetailHistory.load(journal: j, start: t, end: t + 180, columns: 36)
+    expect(fine.interfaceIn["en1"]?[1] == 2 && fine.netOut[1] == 1.6 && fine.netIn[13] == nil, "fine detail and reset")
+    let wide = DetailHistory.load(journal: j, start: t, end: t + 180, columns: 3)
+    let buckets = ActivityHistory.buckets(journal: j, start: t, end: t + 180, bucket: 60)
+    let bytes = Double(3 * wrap + 20)
+    expect(wide.netIn[1] == bytes / 60 && wide.netIn[2] == nil, "detail snapshots remember intervening resets")
+    expect(buckets.count == 3 && buckets[1].netIn == bytes && buckets[2].netIn == nil, "wide history keeps full deltas and skips resets")
+}
+
+test("network: schema 6 remains readable and upgrades without a traffic spike") {
+    let url = freshJournalURL()
+    let old = openJournal(url)
+    let t = 1_800_000_000.0
+    for i in 0...1 {
+        addMoment(old, ts: t + Double(i * 5), ticks: [[0,0,0,0]], interfaces: [("en1", 6, Int64(i * 1024), 0)], snapshot: true)
+    }
+    try! old.execute("ALTER TABLE network DROP COLUMN counter_start; PRAGMA user_version=6")
+    old.close()
+    let reader = try! Journal.openReadOnly(at: url)
+    expect(ActivityHistory.rows(journal: reader, start: t, end: t + 10).last?.netIn == 1024, "read-only legacy history")
+    reader.close()
+    let j = openJournal(url)
+    addMoment(j, ts: t + 10, ticks: [[0,0,0,0]], interfaces: [("en1", 6, 14_518_053_523, 233_739_451)], snapshot: true)
+    try! j.execute("UPDATE network SET counter_start = ts WHERE ts >= \(t + 10)")
+    let rows = ActivityHistory.rows(journal: j, start: t, end: t + 15)
+    expect(rows.map(\.netIn) == [nil, 1024, nil], "old rows preserved, new source starts fresh")
+}
+
 test("history: rows are worked out from the raw readings") {
     let j = openJournal(freshJournalURL())
     let t0 = 1_800_000_000.0
@@ -914,6 +966,11 @@ test("the activity sampler queues raw readings and batches them for one write") 
         }
         print("  network snapshot: \(snapshot.compactMap { $0.columns["name"]?.string })")
         print("  adapter: \(ActivitySampler.adapterDetails() ?? "none")")
+        for row in snapshot where row.columns["type"]?.int.map(NetworkInterface.isPhysical) == true {
+            if let name = row.columns["name"]?.string, let rx = row.columns["ibytes"]?.int, let tx = row.columns["obytes"]?.int {
+                print("  \(name) bytes in/out: \(rx) / \(tx)")
+            }
+        }
         print("  live slots: \(SystemPower.shared.read())")
     }
 }

@@ -56,7 +56,7 @@ it less often; don't summarize it.
 | `samples` | moment | every 5 s | uptime, session id, and copies of event state (power source, lid, power mode, thermal level) |
 | `cpu` | moment | every 5 s | `ticks`: a JSON array with `[user, system, idle, nice]` for each core, in the kernel's core order, counted since boot |
 | `memory` | moment | every 5 s | every field of `vm_statistics64`, in pages or as cumulative counts (`runs.page_size` gives bytes) |
-| `network` | interface | when it changed, plus all of them once a minute with `snapshot = 1` | the interface's `if_data64` counters and link facts |
+| `network` | interface | when it changed, plus snapshots once a minute and on removal | the interface's `if_data64` counters and link facts |
 | `battery` | reading | once a minute | voltage, current, raw capacities in mAh, cycle count, flags, the displayed percent |
 | `power` | reading | once a minute | the power controller's telemetry, including its cumulative counters (units undocumented) |
 | `system` | reading | once a minute | swap, load averages, idle time, memory pressure level |
@@ -70,8 +70,20 @@ For example, CPU percent between two `cpu` rows is the change in user + system +
 the change in all four. An interface with no row at some moment had the same counters as in its
 last row.
 
+On macOS 27.3, `NET_RT_IFLIST2` returned byte counts modulo 4 GiB rounded down to
+whole KiB on Wi-Fi, even in the 64-bit fields. The sampler uses `IFMIB_IFALLDATA`
+with `IFDATA_GENERAL` instead. To compare physical interfaces, run `netstat -ibn -I en1`
+before and after `scripts/check.sh --live`, substituting the active interface name.
+
+`network.counter_start` is the first sample time for an uninterrupted series on that
+interface. A new sampler, reappearance, type or link-state change, or decrease in either
+byte count starts a new series. All chart resolutions compare only matching series on the
+same boot. Legacy rows have a NULL start and remain comparable to one another. Missing
+high bits and traffic across legacy wraps cannot be reliably reconstructed.
+
 The schema is in `Journal.swift` (`scripts/check.sh --schema` prints it); bump
-`Journal.schemaVersion` when it changes. There are no migrations: a journal from an older version
+`Journal.schemaVersion` when it changes. Version 7 adds `counter_start` to version 6 in place.
+Read-only access also works before migration. A journal from an earlier version
 is moved aside (`journal.old-<time>.db`) and a fresh one started, as is one SQLite finds damaged
 (`journal.corrupt-<time>.db`). Any other failure to open it leaves the file where it is. The debug flags below never
 open your own journal; the ones that take `--journal` read the copy you give them.
