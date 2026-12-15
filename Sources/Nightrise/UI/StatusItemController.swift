@@ -139,7 +139,7 @@ final class StatusItemController: NSObject {
     // MARK: Menu bar button
 
     private struct ButtonState: Equatable {
-        enum Icon: Equatable { case attention, lowBattery, cup(steaming: Bool) }
+        enum Icon: Equatable { case attention, settings, lowBattery, cup(steaming: Bool) }
         var icon: Icon, tint: NSColor?, title: String
     }
 
@@ -147,8 +147,9 @@ final class StatusItemController: NSObject {
         guard let button = statusItem.button else { return }
         // A blocking problem (see `AwakeController.needsAttention`) outranks everything else.
         let icon: ButtonState.Icon = controller.needsAttention ? .attention
+            : controller.settingWarning ? .settings
             : controller.nearBatteryCutoff ? .lowBattery : .cup(steaming: controller.isActive)
-        let warning = icon == .attention || icon == .lowBattery
+        let warning = controller.needsAttention || controller.nearBatteryCutoff
         let tint: NSColor? = warning ? .systemOrange : timeoutTint
         // Near the battery cutoff the countdown can't be trusted, so a warning shows no time.
         let title = controller.showCountdownInMenuBar && !warning ? controller.remaining.map { " " + $0.compactString } ?? "" : ""
@@ -162,6 +163,9 @@ final class StatusItemController: NSObject {
             // An orange warning triangle replaces the cup until the problem is fixed; the panel
             // explains it.
             label = "Nightrise needs attention"
+            button.image = Self.warningImage("exclamationmark.triangle.fill", description: label)
+        case .settings:
+            label = "Nightrise detected a sleep or power setting change. Open the popup for details."
             button.image = Self.warningImage("exclamationmark.triangle.fill", description: label)
         case .lowBattery:
             // An orange battery replaces the cup until the session ends.

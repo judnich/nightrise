@@ -63,6 +63,11 @@ enum PreviewRenderer {
             ("2-off-custom", { controller.showCustom = true }),
             ("2b-off-custom-editing", { controller.showCustom = true; controller.beginEditing(.until); controller.editText = "3:30p" }),
             ("3-timer", { controller.start(minutes: 95) }),
+            ("3b-outside-change", {
+                controller.power.debugOverride = (onAC: false, percent: max(controller.batteryCutoffPercent, 10) + 2)
+                controller.highPowerOnCharger = true
+                controller.start(minutes: 95)
+            }),
             ("4-indefinite", { controller.start(.indefinite) }),
             ("4b-battery-warning", { controller.power.debugOverride = (onAC: false, percent: max(controller.batteryCutoffPercent, 10) + 2); if controller.batteryCutoffPercent == 0 { controller.batteryCutoffPercent = 10 }; controller.start(minutes: 95) }),
             ("5-settings", { controller.page = .settings }),
@@ -79,6 +84,7 @@ enum PreviewRenderer {
                 if AwakeController.debugPretendUnauthorized { AwakeController.debugPretendUnauthorized = false; controller.refreshAuthorization() }
                 controller.page = .main; controller.showCustom = false; controller.editing = nil; controller.highPowerOnCharger = savedHighPower
                 setup()
+                controller.previewSettings(conflict: name == "3b-outside-change")
                 render(controller, appearance: appearance, to: dir.appendingPathComponent("\(name)-\(appearance == .aqua ? "light" : "dark").png"))
             }
         }

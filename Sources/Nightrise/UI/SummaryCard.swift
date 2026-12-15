@@ -1,96 +1,114 @@
 import SwiftUI
+import NightriseCore
 
-/// At-a-glance description of what "awake" means with the current settings. Click to edit.
+extension Slot {
+    var label: String {
+        switch self {
+        case .sleepDisabled: "Lid sleep"
+        case .chargerPowerMode: "Charger"
+        case .batteryPowerMode: "Battery"
+        }
+    }
+
+    func reading(_ value: Int?) -> String {
+        guard let value else { return "Unknown" }
+        if self == .sleepDisabled { return value == 1 ? "Disabled" : "Enabled" }
+        switch value {
+        case 0: return "Automatic"
+        case 1: return "Low Power"
+        case 2: return "High Power"
+        default: return "Unknown"
+        }
+    }
+}
+
+private extension SettingStatus {
+    var manager: String {
+        switch owner {
+        case .managing: "Nightrise"
+        case .restoring: "Restoring"
+        case .uncertain: "Unconfirmed"
+        case .external: "External"
+        case .unavailable: "Unmanaged"
+        }
+    }
+}
+
+/// The live value is separate from the switch, which expresses a preference.
 struct ModeSummary: View {
     @EnvironmentObject var controller: AwakeController
 
-    struct Line: Identifiable {
-        enum State: Int { case warning, core, on, off }   // display order
-        let id: String
-        let icon: String
-        let text: String
-        let state: State
-    }
-
-    /// Warnings first, then the always-on core effect, then enabled features, then disabled ones.
-    private var lines: [Line] {
-        var out: [Line] = []
-        if controller.journalError != nil {
-            // Without the journal Nightrise won't change system settings it couldn't undo.
-            out.append(Line(id: "journal", icon: "exclamationmark.triangle.fill", text: "Can't save state: lid and power modes off", state: .warning))
-        }
-        if controller.lidClosedHolding {
-            // One line covers both: open or closed, it stays awake.
-            out.append(Line(id: "core", icon: "laptopcomputer", text: "Staying awake even with lid closed", state: .core))
-        } else {
-            // What a session always does; never dimmed.
-            out.append(Line(id: "core", icon: "laptopcomputer", text: "Staying awake while lid is open", state: .core))
-            if controller.changedOutside(.sleepDisabled) {
-                // Something else turned sleep back on mid-session; Nightrise doesn't fight it.
-                out.append(Line(id: "lid", icon: "exclamationmark.triangle.fill", text: "Lid-closed mode turned off elsewhere", state: .warning))
-            } else if controller.lidClosedMode && controller.journalError == nil {
-                out.append(Line(id: "lid", icon: "exclamationmark.triangle.fill", text: "Lid-closed mode needs approval", state: .warning))
-            } else {
-                out.append(Line(id: "lid", icon: "laptopcomputer", text: "Sleeps when lid closes", state: .off))
+    private var visibleSlots: [Slot] {
+        Slot.allCases.filter { slot in
+            guard let status = controller.settings[slot] else { return false }
+            if status.warning || status.value == slot.target { return true }
+            guard controller.isActive else { return false }
+            switch slot {
+            case .sleepDisabled: return true
+            case .chargerPowerMode: return controller.supportsPowerModes
+            case .batteryPowerMode: return controller.supportsPowerModes && controller.power.hasBattery
             }
         }
-        // Shown in every build (keepDisplayOn is always false without the feature).
-        out.append(Line(id: "display", icon: "display",
-                        text: controller.keepDisplayOn ? "Display stays on, no auto-lock" : "Display sleeps & locks normally",
-                        state: controller.keepDisplayOn ? .on : .off))
-        if controller.power.hasBattery {
-            out.append(Line(id: "battery", icon: "battery.25percent",
-                            text: controller.batteryCutoffPercent > 0 ? "Allows sleep below \(controller.batteryCutoffPercent)% battery" : "No battery limit",
-                            state: controller.batteryCutoffPercent > 0 ? .on : .off))
-        }
-        if controller.highPowerWanted && controller.journalError == nil {
-            let charger = controller.highPowerOnCharger
-            let battery = controller.highPowerOnBattery && controller.power.hasBattery
-            if !controller.powerModeAuthorized {
-                out.append(Line(id: "power", icon: "exclamationmark.triangle.fill", text: "High Power mode needs approval", state: .warning))
-            } else if (charger && controller.changedOutside(.chargerPowerMode)) || (battery && controller.changedOutside(.batteryPowerMode)) {
-                // The energy mode was changed in System Settings (or elsewhere) mid-session.
-                out.append(Line(id: "power", icon: "exclamationmark.triangle.fill", text: "Power mode changed outside Nightrise", state: .warning))
-            } else {
-                // Dimmed when the switch that's on doesn't cover the power source in use right now.
-                let onAC = controller.power.isOnACPower
-                let applies = (charger && onAC) || (battery && !onAC)
-                // Past tense while a session is running (it has been done), present when it would be.
-                let text = charger && battery ? (controller.isActive ? "Activated High Power mode" : "Activates High Power mode")
-                    : charger ? "High Power while on charger" : "High Power while on battery"
-                out.append(Line(id: "power", icon: "gauge.with.dots.needle.67percent", text: text, state: applies ? .on : .off))
-            }
-        }
-        return out.enumerated()
-            .sorted { ($0.element.state.rawValue, $0.offset) < ($1.element.state.rawValue, $1.offset) }
-            .map(\.element)
-    }
-
-    /// While no session is running the card collapses to one line: what turning Nightrise on
-    /// will do, in the future tense. Anything that needs attention first takes its place.
-    private var collapsedLine: Line {
-        if let warning = lines.first(where: { $0.state == .warning }) { return warning }
-        return controller.lidClosedHolding
-            ? Line(id: "core", icon: "laptopcomputer", text: "Will stay awake even with lid closed", state: .core)
-            : Line(id: "core", icon: "laptopcomputer", text: "Will stay awake while lid is open", state: .core)
     }
 
     var body: some View {
         Button { controller.page = .settings } label: {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(controller.isActive ? lines : [collapsedLine]) { line in
-                        SummaryRow(icon: line.icon, text: line.text,
-                                   tint: line.state == .warning ? .orange : nil,
-                                   dim: line.state == .off)
+            HStack {
+                VStack(alignment: .leading, spacing: 7) {
+                    if controller.journalError != nil {
+                        warning("Can’t save or verify system settings")
+                    }
+                    if controller.lidClosedMode && !controller.lidClosedAuthorized {
+                        warning("Lid-closed mode needs approval")
+                    }
+                    if controller.highPowerWanted && !controller.powerModeAuthorized {
+                        warning("High Power mode needs approval")
+                    }
+                    if !controller.isActive && !controller.settingWarning && visibleSlots.isEmpty {
+                        SummaryRow(icon: "laptopcomputer", text: controller.lidClosedEffective
+                                   ? "Will stay awake even with lid closed" : "Will stay awake while lid is open")
+                    }
+                    ForEach(visibleSlots, id: \.self) { slot in
+                        if let status = controller.settings[slot] {
+                            HStack(spacing: 5) {
+                                Image(systemName: slot == .sleepDisabled ? "laptopcomputer" :
+                                        slot == .chargerPowerMode ? "powerplug" : "battery.75percent")
+                                    .frame(width: 16)
+                                    .foregroundStyle(.secondary)
+                                Text(slot.label)
+                                Text(slot.reading(status.value)).foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                                Text(status.manager)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(status.warning ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                            }
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                        }
+                    }
+                    if controller.isActive {
+                        SummaryRow(icon: "display", text: controller.keepDisplayOn
+                                   ? "Display stays on, no auto-lock" : "Display sleeps & locks normally",
+                                   dim: !controller.keepDisplayOn)
+                        if controller.power.hasBattery {
+                            SummaryRow(icon: "battery.25percent", text: controller.batteryCutoffPercent > 0
+                                       ? "Allows sleep below \(controller.batteryCutoffPercent)% battery" : "No battery limit",
+                                       dim: controller.batteryCutoffPercent == 0)
+                        }
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 CardChevron()
             }
+            .multilineTextAlignment(.leading)
             .padding(10)
         }
         .buttonStyle(CardButtonStyle())
+    }
+
+    private func warning(_ text: String) -> some View {
+        SummaryRow(icon: "exclamationmark.triangle.fill", text: text, tint: .orange)
     }
 }
 

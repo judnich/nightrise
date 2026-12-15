@@ -20,27 +20,18 @@ enum PrivilegedPower {
 
     // MARK: Setup
 
-    /// Never issue an unjournaled disable. When already disabled, check the policy
-    /// without writing: a stale one could otherwise reverse a concurrent restore.
-    /// Only the actual sudo -n write proves passwordless access.
-    static var canSetSleepDisabled: Bool {
-        SystemPower.lock.withLock {
-            guard let disabled = SystemPower.sleepDisabledReading else { return false }
-            if disabled {
-                return SystemPower.run("/usr/bin/sudo", ["-n", "-l", pmset] + Slot.sleepDisabled.pmsetArguments(0)).status == 0
-            }
-            return SystemPower.sudoPmset(Slot.sleepDisabled.pmsetArguments(0)).ok
+    /// Read the passwordless grants. Writing back a sampled value can race a
+    /// restore or overwrite an outside change, even during an access check.
+    static func permissions() -> (sleep: Bool, power: Bool) {
+        let result = SystemPower.run("/usr/bin/sudo", ["-n", "-l"])
+        guard result.status == 0 else { return (false, false) }
+        let grants = result.output.split(separator: "\n").flatMap { line -> [String] in
+            guard let range = line.range(of: "NOPASSWD:") else { return [] }
+            return line[range.upperBound...].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         }
-    }
-
-    /// True when sudo will run `pmset powermode` without a password (same no-op technique).
-    static var canSetPowerMode: Bool {
-        SystemPower.lock.withLock {
-            guard let modes = SystemPower.powerModes() else { return false }
-            if let b = modes.battery { return SystemPower.sudoPmset(Slot.batteryPowerMode.pmsetArguments(b)).ok }
-            if let c = modes.charger { return SystemPower.sudoPmset(Slot.chargerPowerMode.pmsetArguments(c)).ok }
-            return false
-        }
+        let allowed = Set(grants)
+        return (allowedCommands.prefix(2).allSatisfy(allowed.contains),
+                allowedCommands.dropFirst(2).allSatisfy(allowed.contains))
     }
 
     /// Prompts for an admin password and installs the sudoers rule. Returns an error message on failure.

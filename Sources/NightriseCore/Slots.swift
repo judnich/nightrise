@@ -54,9 +54,7 @@ public final class SystemPower: SlotBackend {
     public static let shared = SystemPower()
     public static let pmset = "/usr/bin/pmset"
 
-    /// Serializes every privileged pmset call: `sudoPmset` holds it while it runs. Code that
-    /// reads a value and writes it back, as the app's access probes do, also holds it around
-    /// both steps, so that a real change can't land in between and be undone.
+    /// Serializes privileged pmset writes.
     public static let lock = NSRecursiveLock()
 
     public func read() -> [Slot: Int] {
@@ -84,17 +82,21 @@ public final class SystemPower: SlotBackend {
         }
         let result = run(pmset, ["-g"])
         guard result.status == 0, !result.output.isEmpty else { return nil }
-        return result.output.split(separator: "\n").contains { line in
+        for line in result.output.split(separator: "\n") {
             let parts = line.split(whereSeparator: \.isWhitespace)
-            return parts.first == "SleepDisabled" && parts.last == "1"
+            guard parts.first == "SleepDisabled", parts.count == 2 else { continue }
+            if parts.last == "1" { return true }
+            if parts.last == "0" { return false }
         }
+        return nil
     }
 
     public static var isSleepDisabled: Bool { sleepDisabledReading ?? false }
 
     /// Current power mode per source, or nil if this Mac doesn't support power modes.
     public static func powerModes() -> (battery: Int?, charger: Int?)? {
-        parsePowerModes(run(pmset, ["-g", "custom"]).output)
+        let result = run(pmset, ["-g", "custom"])
+        return result.status == 0 ? parsePowerModes(result.output) : nil
     }
 
     /// Reads the power modes out of what `pmset -g custom` prints.
@@ -106,7 +108,7 @@ public final class SystemPower: SlotBackend {
             if line.hasPrefix("Battery Power") { current = .battery; continue }
             if line.hasPrefix("AC Power") { current = .charger; continue }
             let parts = line.split(whereSeparator: \.isWhitespace)
-            guard parts.count == 2, parts[0] == "powermode", let v = Int(parts[1]) else { continue }
+            guard parts.count == 2, parts[0] == "powermode", let v = Int(parts[1]), PowerMode.all.contains(v) else { continue }
             if current == .battery { battery = v } else if current == .charger { charger = v }
         }
         if battery == nil && charger == nil { return nil }

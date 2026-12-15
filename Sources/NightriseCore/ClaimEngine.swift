@@ -3,9 +3,8 @@ import Foundation
 /// Decides when Nightrise sets, leaves alone, and restores each system setting ("slot").
 ///
 /// Leave a pre-existing target alone. Before changing a setting, journal the original.
-/// Power modes are relinquished on an outside change. Sleep is deliberately asymmetric:
-/// once we may have disabled sleep, even a read of zero can be stale. Keep the original
-/// through crashes and explicitly enable sleep on release before forgetting the claim.
+/// A stale or missing readback never cancels an attempted write. Sleep remains
+/// our responsibility. For power modes, respect a confirmed outside choice.
 public final class ClaimEngine {
     public enum State: String {
         /// Intent recorded; the write may or may not have happened.
@@ -26,6 +25,8 @@ public final class ClaimEngine {
     public struct Outcome {
         /// Slots whose claim state changed.
         public var changed: Set<Slot> = []
+        /// Includes handoffs discovered at stop, when no claim row remains.
+        public var relinquished: Set<Slot> = []
         /// Slots restored to their original value in this pass.
         public var released: Set<Slot> = []
         /// Slots that should have been restored but the write failed: (slot, original).
@@ -45,9 +46,9 @@ public final class ClaimEngine {
     private var retryAfter: [Slot: Date] = [:]
     // A successful restore can take time to appear in the registry. On restart we
     // conservatively issue the idempotent restore again instead of trusting an old zero.
-    private var verifySleepAfter: Date?
-    private var sleepRestoreSent: Bool { verifySleepAfter != nil }
-    private var sleepApplyRetry: Date?
+    private var verifyAfter: [Slot: Date] = [:]
+    private var applyRetry: [Slot: Date] = [:]
+    private var confirmChangeAfter: [Slot: Date] = [:]
     private let journal: Journal
     private let backend: SlotBackend
     public var now: () -> Date = { Date() }
@@ -61,13 +62,12 @@ public final class ClaimEngine {
             guard let slot = Slot(rawValue: row.slot), let state = State(rawValue: row.state) else { continue }
             claims[slot] = Claim(state: state, original: row.original, target: row.target)
         }
-        if claims[.sleepDisabled]?.owned != true, try journal.hasUnrestoredSleepWrite() {
-            let slot = Slot.sleepDisabled
-            let recovered = Claim(state: .held, original: 0, target: slot.target)
-            // The original event itself remains durable if the journal is temporarily unwritable.
+        for slot in Slot.allCases where claims[slot]?.owned != true {
+            guard let original = try journal.unrestoredOriginal(slot) else { continue }
+            let recovered = Claim(state: slot == .sleepDisabled ? .held : .pending, original: original, target: slot.target)
             claims[slot] = recovered
-            set(slot, recovered, .init("recover-adopt", slot: slot.rawValue, original: 0, target: slot.target,
-                                       trigger: "legacy-sleep-readback"))
+            set(slot, recovered, .init("recover-adopt", slot: slot.rawValue, original: original, target: slot.target,
+                                       trigger: "legacy-readback"))
         }
     }
 
@@ -81,11 +81,14 @@ public final class ClaimEngine {
     public var isEmpty: Bool { claims.isEmpty }
 
     /// Forget any write backoff, e.g. after the user re-approves the admin rule.
-    public func clearRetryDelays() { retryAfter.removeAll(); sleepApplyRetry = nil }
+    public func clearRetryDelays() {
+        retryAfter.removeAll()
+        for slot in applyRetry.keys { applyRetry[slot] = .distantPast }
+    }
 
     /// Called only after the administrator-authorized restore command succeeded.
-    public func sleepRestoredWithPassword() {
-        verifySleepAfter = now()
+    public func restoredWithPassword(_ slots: Set<Slot>) {
+        for slot in slots { verifyAfter[slot] = now() }
     }
 
     // MARK: Observing
@@ -128,7 +131,7 @@ public final class ClaimEngine {
         if Slot.allCases.contains(where: { needsWrite($0, wanted.contains($0)) }) { _ = read(trigger: trigger) }
         for slot in Slot.allCases {
             let before = claims[slot]
-            step(slot, want: wanted.contains(slot), trigger: trigger, outcome: &outcome)
+            step(slot, wanted.contains(slot), trigger: trigger, outcome: &outcome)
             if claims[slot] != before { outcome.changed.insert(slot) }
         }
         return outcome
@@ -143,36 +146,19 @@ public final class ClaimEngine {
     /// wanted slot with no claim always counts, even at its target, because the decision to
     /// claim it or leave it alone should rest on a fresh read.
     private func needsWrite(_ slot: Slot, _ want: Bool) -> Bool {
-        if slot == .sleepDisabled, let claim = claims[slot], claim.owned {
-            return sleepRestoreSent || (want ? claim.state == .pending && canRetryDisable : canAttempt(slot))
-        }
-        guard let current = values[slot], canAttempt(slot) else { return false }
-        switch claims[slot]?.state {
-        case nil: return want
-        case .pending, .held: return !want && current == claims[slot]!.target
-        case .external, .relinquished: return false
-        }
+        guard let claim = claims[slot] else { return want && canAttempt(slot) }
+        guard claim.owned else { return false }
+        if verifyAfter[slot] != nil || !want { return true }
+        if let deadline = confirmChangeAfter[slot] { return now() >= deadline }
+        return claim.state == .pending && (applyRetry[slot] ?? .distantPast) <= now()
     }
 
-    private func step(_ slot: Slot, want: Bool, trigger: String, outcome: inout Outcome) {
-        if slot == .sleepDisabled, let claim = claims[slot], claim.owned {
-            reconcileOwnedSleep(claim, want: want, trigger: trigger, outcome: &outcome)
+    private func step(_ slot: Slot, _ want: Bool, trigger: String, outcome: inout Outcome) {
+        if let claim = claims[slot], claim.owned {
+            reconcileOwned(slot, claim, want: want, trigger: trigger, outcome: &outcome)
             return
         }
-        // A slot this Mac doesn't have (or that can't be read) is never claimed, and a claim on
-        // one can't be judged: leave it until it can be read.
         guard let current = values[slot] else { return }
-
-        // First settle a write that a crash interrupted.
-        if let claim = claims[slot], claim.state == .pending {
-            if current == claim.target {
-                set(slot, Claim(state: .held, original: claim.original, target: claim.target),
-                    .init("recover-adopt", slot: slot.rawValue, observed: current, original: claim.original, target: claim.target, trigger: trigger))
-            } else {
-                set(slot, nil, .init("recover-drop", slot: slot.rawValue, observed: current, original: claim.original, target: claim.target, trigger: trigger))
-            }
-        }
-
         guard let claim = claims[slot] else {
             guard want, canAttempt(slot) else { return }
             let target = slot.target
@@ -188,16 +174,8 @@ public final class ClaimEngine {
         }
 
         switch claim.state {
-        case .pending:
-            return   // only if the journal write above failed; try again next pass
-        case .held:
-            if current != claim.target {
-                // Something else changed it: it is no longer ours to restore.
-                set(slot, want ? Claim(state: .relinquished, original: nil, target: claim.target) : nil,
-                    .init("relinquish", slot: slot.rawValue, observed: current, original: claim.original, target: claim.target, trigger: trigger))
-            } else if !want, canAttempt(slot) {
-                release(slot, claim, trigger: trigger, outcome: &outcome)
-            }
+        case .pending, .held:
+            return // handled above
         case .external:
             if !want {
                 set(slot, nil, .init("external-end", slot: slot.rawValue, observed: current, target: claim.target, trigger: trigger))
@@ -212,15 +190,39 @@ public final class ClaimEngine {
         }
     }
 
-    private var canRetryDisable: Bool { sleepApplyRetry.map { now() >= $0 } ?? true }
-
-    private func reconcileOwnedSleep(_ claim: Claim, want: Bool, trigger: String, outcome: inout Outcome) {
-        let slot = Slot.sleepDisabled
+    private func reconcileOwned(_ slot: Slot, _ claim: Claim, want: Bool, trigger: String, outcome: inout Outcome) {
+        guard let original = claim.original else { return }
+        let current = values[slot]
+        if slot != .sleepDisabled {
+            // Missing reads may hide a user choice. Keep the original until we can check.
+            guard let current else { return }
+            let thirdMode = current != original && current != claim.target
+            // Before High has ever been confirmed, the original may just be stale.
+            // After confirmation, sample again later before honoring a return to it.
+            let checkChange = want && current == original && claim.state == .held && verifyAfter[slot] == nil
+            if checkChange {
+                let deadline = confirmChangeAfter[slot] ?? now().addingTimeInterval(1)
+                confirmChangeAfter[slot] = deadline
+                guard now() >= deadline else { return }
+            }
+            if thirdMode || checkChange {
+                let next = want ? Claim(state: .relinquished, original: nil, target: claim.target) : nil
+                if set(slot, next, .init("relinquish", slot: slot.rawValue, observed: current,
+                                         original: original, target: claim.target, trigger: trigger)) {
+                    outcome.relinquished.insert(slot)
+                    reset(slot)
+                }
+                return
+            }
+            confirmChangeAfter[slot] = nil
+            if want && current == original && claim.state == .pending && verifyAfter[slot] == nil
+                && applyRetry[slot] == nil { return }
+        }
         if !want {
-            sleepApplyRetry = nil  // a failed disable must never delay enabling sleep
-            if let until = verifySleepAfter, now() < until { return }
-            if sleepRestoreSent && values[slot] == claim.original {
-                finishSleepRestore(trigger: trigger, outcome: &outcome)
+            applyRetry[slot] = nil
+            if let until = verifyAfter[slot], now() < until { return }
+            if verifyAfter[slot] != nil && current == original {
+                finishRestore(slot, trigger: trigger, outcome: &outcome)
             } else if canAttempt(slot) {
                 release(slot, claim, trigger: trigger, outcome: &outcome)
             }
@@ -228,26 +230,29 @@ public final class ClaimEngine {
         }
 
         retryAfter[slot] = nil
-        // A late zero (even after an earlier one) is never proof that we lost ownership.
-        guard claim.state == .pending || sleepRestoreSent else { return }
-        if !sleepRestoreSent && values[slot] == claim.target {
-            sleepApplyRetry = nil
-            set(slot, Claim(state: .held, original: claim.original, target: claim.target),
-                .init("recover-adopt", slot: slot.rawValue, observed: claim.target, original: claim.original,
+        guard claim.state == .pending || verifyAfter[slot] != nil else { return }
+        if verifyAfter[slot] == nil && current == claim.target {
+            applyRetry[slot] = nil
+            set(slot, Claim(state: .held, original: original, target: claim.target),
+                .init("recover-adopt", slot: slot.rawValue, observed: claim.target, original: original,
                       target: claim.target, trigger: trigger))
-        } else if let original = claim.original, canRetryDisable {
-            // Reuse the durable original, including if a new session overlaps a restore.
+        } else if (applyRetry[slot] ?? .distantPast) <= now() {
             writeTarget(slot, original: original, target: claim.target, trigger: trigger)
         }
     }
 
-    private func finishSleepRestore(trigger: String, outcome: inout Outcome, result: WriteResult? = nil) {
-        let slot = Slot.sleepDisabled
+    private func reset(_ slot: Slot) {
+        verifyAfter[slot] = nil
+        retryAfter[slot] = nil
+        applyRetry[slot] = nil
+        confirmChangeAfter[slot] = nil
+    }
+
+    private func finishRestore(_ slot: Slot, trigger: String, outcome: inout Outcome, result: WriteResult? = nil) {
         if set(slot, nil, .init("restored", slot: slot.rawValue, observed: values[slot],
                                 original: claims[slot]?.original, target: slot.target, trigger: trigger,
                                 status: result.map { Int($0.status) }, durationMs: result?.durationMs)) {
-            verifySleepAfter = nil
-            retryAfter[slot] = nil
+            reset(slot)
             outcome.released.insert(slot)
         }
     }
@@ -267,57 +272,36 @@ public final class ClaimEngine {
         let result = backend.write(slot, target)
         _ = read(trigger: trigger, afterWriting: slot)
         let after = values[slot]
-        if slot == .sleepDisabled {
-            verifySleepAfter = nil
-            sleepApplyRetry = nil
-            if !result.ok && after != target {
-                // Even an unsuccessful command may have partially applied. Retain intent.
-                set(slot, Claim(state: .pending, original: original, target: target),
-                    .init("claim-unconfirmed", slot: slot.rawValue, observed: after, original: original, target: target,
-                          trigger: trigger, status: Int(result.status), durationMs: result.durationMs, detail: Self.trim(result.output)))
-                sleepApplyRetry = now().addingTimeInterval(Self.retryDelay)
-                return
-            }
-        }
-        if after == target || (slot == .sleepDisabled && result.ok) {
-            set(slot, Claim(state: .held, original: original, target: target),
-                .init("claim-applied", slot: slot.rawValue, observed: after, original: original, target: target, trigger: trigger,
-                      status: Int(result.status), durationMs: result.durationMs))
-        } else {
-            set(slot, nil, .init("claim-failed", slot: slot.rawValue, observed: after, original: original, target: target, trigger: trigger,
-                                 status: Int(result.status), durationMs: result.durationMs, detail: Self.trim(result.output)))
-            retryAfter[slot] = now().addingTimeInterval(Self.retryDelay)
-        }
+        reset(slot)
+        let confirmed = after == target || (slot == .sleepDisabled && result.ok)
+        set(slot, Claim(state: confirmed ? .held : .pending, original: original, target: target),
+            .init(confirmed ? "claim-applied" : "claim-unconfirmed", slot: slot.rawValue, observed: after,
+                  original: original, target: target, trigger: trigger, status: Int(result.status),
+                  durationMs: result.durationMs, detail: Self.trim(result.output)))
+        if !confirmed && !result.ok { applyRetry[slot] = now().addingTimeInterval(Self.retryDelay) }
     }
 
     private func release(_ slot: Slot, _ claim: Claim, trigger: String, outcome: inout Outcome) {
-        guard let original = claim.original else {
-            set(slot, nil, .init("release-drop", slot: slot.rawValue, target: claim.target, trigger: trigger))
-            return
-        }
+        guard let original = claim.original else { return }
         let before = values[slot]
         journal.log(.init("restore-intent", slot: slot.rawValue, observed: values[slot], original: original, target: claim.target, trigger: trigger), durable: true)
         // Only the latest restore attempt can be confirmed by a subsequent read.
-        if slot == .sleepDisabled { verifySleepAfter = nil }
+        verifyAfter[slot] = nil
         let result = backend.write(slot, original)
         _ = read(trigger: trigger, afterWriting: slot)
         let after = values[slot]
-        if slot == .sleepDisabled && result.ok {
-            verifySleepAfter = now()
+        if result.ok {
+            verifyAfter[slot] = now()
             if before == claim.target && after == original {
-                finishSleepRestore(trigger: trigger, outcome: &outcome, result: result)
+                finishRestore(slot, trigger: trigger, outcome: &outcome, result: result)
             } else {
-                // Two identical zeros can both predate a delayed disable. Keep the
+                // Identical readings can both predate a delayed write. Keep the
                 // durable claim through a later check, even if we quit in between.
-                if after == original { verifySleepAfter = now().addingTimeInterval(1) }
-                retryAfter[slot] = after == original ? verifySleepAfter : now().addingTimeInterval(Self.retryDelay)
+                if after == original { verifyAfter[slot] = now().addingTimeInterval(1) }
+                retryAfter[slot] = after == original ? verifyAfter[slot] : now().addingTimeInterval(Self.retryDelay)
                 journal.log(.init("restore-unconfirmed", slot: slot.rawValue, observed: after, original: original,
                                   target: claim.target, trigger: trigger, status: Int(result.status), durationMs: result.durationMs))
             }
-        } else if slot != .sleepDisabled && after != claim.target {
-            set(slot, nil, .init("restored", slot: slot.rawValue, observed: after, original: original, target: claim.target, trigger: trigger,
-                                 status: Int(result.status), durationMs: result.durationMs))
-            outcome.released.insert(slot)
         } else {
             journal.log(.init("restore-failed", slot: slot.rawValue, observed: after, original: original, target: claim.target, trigger: trigger,
                               status: Int(result.status), durationMs: result.durationMs, detail: Self.trim(result.output)))

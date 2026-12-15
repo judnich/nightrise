@@ -432,13 +432,22 @@ public final class Journal: @unchecked Sendable {
 
     /// Older builds deleted the claim on a stale read even when pmset succeeded.
     /// A later claim-skip or external-end does not undo that write. A restore does.
-    func hasUnrestoredSleepWrite() throws -> Bool {
+    func unrestoredOriginal(_ slot: Slot) throws -> Int? {
         lock.lock(); defer { lock.unlock() }
-        return try queryInt("""
-            SELECT kind = 'claim-failed' AND status = 0 AND original = 0 AND target = 1
-            FROM events WHERE slot = 'sleep-disabled' AND (kind = 'restored' OR (kind = 'claim-failed' AND status = 0))
+        var original: Int?
+        try query("""
+            SELECT kind,original,target FROM events WHERE slot=? AND
+                (kind='restored' OR (kind='claim-failed' AND status=0)
+                 OR (slot!='sleep-disabled' AND kind='relinquish' AND original IS NOT NULL))
             ORDER BY id DESC LIMIT 1
-            """) == 1
+            """, [.text(slot.rawValue)]) { row in
+            guard String(cString: sqlite3_column_text(row, 0)) == "claim-failed",
+                  sqlite3_column_type(row, 1) == SQLITE_INTEGER,
+                  sqlite3_column_int64(row, 2) == slot.target else { return }
+            let value = Int(sqlite3_column_int64(row, 1))
+            if (0..<slot.target).contains(value) { original = value }
+        }
+        return original
     }
 
     /// Writes (or with `row == nil`, removes) a slot's claim together with the event explaining

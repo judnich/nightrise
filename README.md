@@ -76,10 +76,16 @@ Lid-closed mode and High Power mode are system settings. For each one:
 - When a session starts, Nightrise records the current value and changes it, unless it already
   has the wanted value.
 - When the session ends, Nightrise restores the recorded value.
-- If you or another app change the power mode during the session, Nightrise leaves that choice alone.
+- Nightrise keeps the original power mode through delayed or missing readings, including across
+  restarts. If it confirms a different power mode was chosen elsewhere, it leaves that choice alone.
 - Once Nightrise attempts to disable sleep, it keeps responsibility for enabling sleep again.
   macOS can briefly report an old value after a change. Even if another app changes the flag
   in the meantime, Nightrise explicitly enables sleep at the end and checks the result.
+
+The main popup shows what macOS reports for lid sleep, charger power mode and battery power
+mode, along with who manages each one. An orange menu bar icon flags changes. The popup
+stacks a separate warning for each outside change, pre-existing target or unconfirmed setting.
+You can dismiss individual notices. Pending restores stay visible until verified.
 
 Each change is written to a journal before it is made, so that after a crash or power loss the
 next launch can restore the settings and resume the session.

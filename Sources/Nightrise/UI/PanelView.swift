@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import NightriseCore
 
 /// Root of the drop-down panel: shows the main page or Settings.
 struct PanelView: View {
@@ -41,10 +42,7 @@ struct MainPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
-            if controller.nearBatteryCutoff {
-                batteryWarning("Battery at \(controller.power.batteryPercent ?? 0)%",
-                               "Stay Awake turns off below \(controller.batteryCutoffPercent)% and your Mac can sleep. Plug in to keep it going.")
-            }
+            if controller.endDate == nil { warnings }
             // Only this section changes when toggling, with a crossfade. An indefinite session
             // shows the same picker as Off (picking one sets that limit from now). A timed
             // session shows the timer, which is a little shorter, so the panel resizes with it.
@@ -67,9 +65,35 @@ struct MainPage: View {
         .padding(16)
     }
 
-    private func batteryWarning(_ title: String, _ message: String) -> some View {
+    @ViewBuilder private var warnings: some View {
+        let slots = Slot.allCases.filter { controller.settings[$0]?.warning == true }
+        if controller.nearBatteryCutoff || controller.batteryEndsFirst != nil || !slots.isEmpty {
+            VStack(spacing: 6) {
+                if controller.nearBatteryCutoff {
+                    warningCard("Battery at \(controller.power.batteryPercent ?? 0)%",
+                                "Stay Awake turns off below \(controller.batteryCutoffPercent)% and your Mac can sleep. Plug in to keep it going.")
+                } else if let lasts = controller.batteryEndsFirst {
+                    let cutoff = controller.batteryCutoffPercent
+                    warningCard("Battery may only last \(lasts.compactString)",
+                                cutoff > 0
+                                    ? "Battery is projected to reach \(cutoff)% and turn Stay Awake off before the timer ends. Plug in to prevent this."
+                                    : "Battery is projected to run out before the timer ends. Plug in to prevent this.")
+                }
+                ForEach(slots, id: \.self) { slot in
+                    if let status = controller.settings[slot] {
+                        let notice = status.notice(for: slot)
+                        warningCard(notice.title, notice.message, icon: "exclamationmark.triangle.fill",
+                                    dismiss: status.unresolved ? nil : slot)
+                    }
+                }
+            }
+        }
+    }
+
+    private func warningCard(_ title: String, _ message: String, icon: String = "battery.25percent",
+                             dismiss: Slot? = nil) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "battery.25percent")
+            Image(systemName: icon)
                 .font(.system(size: 15))
                 .foregroundStyle(.orange)
                 .padding(.top, 1)
@@ -82,6 +106,15 @@ struct MainPage: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
+            if let dismiss {
+                Button { controller.acknowledgeChange(dismiss) } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                        .frame(width: 16, height: 16).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Dismiss " + title)
+            }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.orange.opacity(0.12)))
@@ -204,17 +237,9 @@ struct MainPage: View {
             // popup is a little shorter during a timed session.
             progressRow
                 .frame(height: 13, alignment: .top)
-            if !controller.nearBatteryCutoff, let lasts = controller.batteryEndsFirst {
-                let cutoff = controller.batteryCutoffPercent
-                batteryWarning("Battery may only last \(lasts.compactString)",
-                               cutoff > 0
-                                   ? "Battery is projected to reach \(cutoff)% and turn Stay Awake off before the timer ends. Plug in to prevent this."
-                                   : "Battery is projected to run out before the timer ends. Plug in to prevent this.")
-                    // The bar's row has empty space under the bar; pull the box up so the gap
-                    // above it matches the one below.
-                    .padding(.top, -3)
-                    .padding(.bottom, 4)
-            }
+            warnings
+                .padding(.top, -3)
+                .padding(.bottom, 4)
             VStack(spacing: 6) {
                 ForEach(extendRows.indices, id: \.self) { row in
                     HStack(spacing: 6) {
@@ -286,5 +311,37 @@ struct MainPage: View {
         }
         .frame(height: 6)
         .padding(.horizontal, 5)      // room for the dot and its glow at either end
+    }
+}
+
+private extension SettingStatus {
+    func notice(for slot: Slot) -> (title: String, message: String) {
+        let name = switch slot {
+        case .sleepDisabled: "Lid sleep"
+        case .chargerPowerMode: "Charger mode"
+        case .batteryPowerMode: "Battery mode"
+        }
+        let reading = slot.reading(value)
+        let current: String
+        if value == nil { current = "The current value is unknown." }
+        else if slot == .sleepDisabled { current = "Lid sleep appears \(reading.lowercased())." }
+        else { current = "macOS reports \(reading)." }
+        switch owner {
+        case .external:
+            if !changed && !discrepancy {
+                return (name + " managed externally", current + " Nightrise found this setting already in place and will leave it alone.")
+            }
+            return (name + " changed", current + " Nightrise won’t override this external setting.")
+        case .managing:
+            return (name + " changed", current + " Nightrise is managing this setting and will restore it.")
+        case .restoring:
+            return (name + " restore pending", current + " Nightrise will keep checking until it verifies the restore.")
+        case .uncertain:
+            let action = slot == .sleepDisabled ? "re-enable sleep" : "restore the previous mode"
+            return (name + (discrepancy ? " changed" : " unconfirmed"),
+                    current + " Nightrise will still \(action) at session end.")
+        case .unavailable:
+            return (name + " unavailable", current + " Nightrise couldn’t take control of this setting.")
+        }
     }
 }

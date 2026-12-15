@@ -10,8 +10,8 @@ import NightriseCore
 /// on, and switch to High Power mode (separately for the charger and for battery).
 ///
 /// The system settings are handled as *claims* (see `ClaimEngine`): Nightrise records what a
-/// setting was before changing it, puts it back when the session ends only if nothing else has
-/// changed it since, and leaves alone anything that already had the value it wanted. Every step is
+/// setting was before changing it and leaves pre-existing targets alone. A confirmed outside
+/// power choice wins. An attempted sleep disable always requires restoration. Every step is
 /// written to the journal first, so anything left behind by a crash is undone on the next launch.
 ///
 /// UI state lives here too, because SwiftUI's `@State` needs Xcode's macro plugin and this
@@ -121,7 +121,7 @@ final class AwakeController: ObservableObject {
     // Journal and claims (nil in debug runs, and if the journal can't be opened).
     private var journal: Journal?
     private var engine: ClaimEngine?
-    private var sleepRestoreCheck: DispatchWorkItem?
+    private var restoreCheck: DispatchWorkItem?
     private var prefsWatcher: PrefsWatcher?
     private var lidWatcher: LidWatcher?
     private var memoryPressure: DispatchSourceMemoryPressure?
@@ -134,9 +134,8 @@ final class AwakeController: ObservableObject {
     private var lidClosed = LidWatcher.isLidClosed
     private var lastOnAC: Bool?
 
-    /// What Nightrise currently holds, or has let go of, per system setting. Drives the notes in
-    /// the panel ("changed outside Nightrise").
-    @Published private(set) var claimStates: [Slot: ClaimEngine.State] = [:]
+    @Published private(set) var settings: [Slot: SettingStatus] = [:]
+    private var settingMonitor = SettingMonitor()
     /// Set when the journal can't be opened or written. Nightrise then makes no system changes,
     /// because it couldn't promise to undo them.
     @Published private(set) var journalError: String? = nil
@@ -500,9 +499,9 @@ final class AwakeController: ObservableObject {
         if debugPretendUnauthorized {
             return AuthorizationState(installed: PrivilegedPower.isNightriseRuleInstalled, lid: false, power: false)
         }
+        let grants = PrivilegedPower.permissions()
         return AuthorizationState(installed: PrivilegedPower.isNightriseRuleInstalled,
-                                  lid: PrivilegedPower.canSetSleepDisabled,
-                                  power: powerModes && PrivilegedPower.canSetPowerMode)
+                                  lid: grants.sleep, power: powerModes && grants.power)
     }
 
     /// Publish only what changed, so an unchanged re-check never re-renders the panel.
@@ -515,7 +514,10 @@ final class AwakeController: ObservableObject {
             journal?.log(.init("authorization", detail: "rule=\(s.installed) lid=\(s.lid) power=\(s.power)"))
             engine?.clearRetryDelays()   // a newly approved rule should take effect now, not in 30 s
         }
-        if shouldReevaluate { reevaluate(changed ? "authorization" : "tick") }
+        if shouldReevaluate {
+            if panelIsOpen { engine?.refresh(trigger: "panel") }
+            reevaluate(changed ? "authorization" : "tick")
+        }
     }
 
     // MARK: Derived
@@ -566,12 +568,30 @@ final class AwakeController: ObservableObject {
     var highPowerChargerEffective: Bool { highPowerOnCharger && supportsPowerModes && powerModeAuthorized && canClaim }
     var highPowerBatteryEffective: Bool { highPowerOnBattery && power.hasBattery && supportsPowerModes && powerModeAuthorized && canClaim }
 
-    /// The session wants this setting, but something outside Nightrise changed it, so Nightrise
-    /// has stopped managing it until the session ends.
-    func changedOutside(_ slot: Slot) -> Bool { isActive && claimStates[slot] == .relinquished }
+    var settingWarning: Bool { journalError != nil || settings.values.contains(where: \.warning) }
 
-    /// Lid-closed mode is on, authorized, and (during a session) still in Nightrise's hands.
-    var lidClosedHolding: Bool { lidClosedEffective && !changedOutside(.sleepDisabled) }
+    func acknowledgeChange(_ slot: Slot) {
+        settingMonitor.acknowledge(slot)
+        updateSettings()
+    }
+
+    private func updateSettings(relinquished: Set<Slot> = []) {
+        guard let engine else { return }
+        let next = settingMonitor.update(engine: engine, wanted: wantedSlots, relinquished: relinquished)
+        if settings != next { settings = next }
+    }
+
+    /// Simulate ownership without touching the journal or power settings.
+    func previewSettings(conflict: Bool) {
+        guard !persistSession else { return }
+        settings = Dictionary(uniqueKeysWithValues: Slot.allCases.map { slot in
+            let wanted = wantedSlots.contains(slot)
+            let claim: ClaimEngine.State? = conflict && slot == .chargerPowerMode ? .relinquished : wanted ? .held : nil
+            let value = conflict ? (slot == .chargerPowerMode ? 1 : 0) : wanted ? slot.target : 0
+            return (slot, SettingStatus(slot: slot, claim: claim, wanted: wanted, value: value, changed: claim == .relinquished,
+                                        discrepancy: conflict && slot == .sleepDisabled))
+        })
+    }
 
     // MARK: Login item
 
@@ -739,37 +759,38 @@ final class AwakeController: ObservableObject {
         if !outcome.failedRelease.isEmpty && !declinedPasswordRestore {
             if PrivilegedPower.restoreWithPassword(outcome.failedRelease) {
                 let restored = Set(outcome.failedRelease.map(\.slot))
-                if restored.contains(.sleepDisabled) { engine.sleepRestoredWithPassword() }
+                engine.restoredWithPassword(restored)
                 engine.refresh(trigger: "password-restore")
-                outcome = engine.reconcile(wanted: wantedSlots, trigger: "password-restore")
-                outcome.released.formUnion(restored.subtracting([.sleepDisabled]))
+                let verified = engine.reconcile(wanted: wantedSlots, trigger: "password-restore")
+                outcome.released.formUnion(verified.released)
+                outcome.changed.formUnion(verified.changed)
+                outcome.relinquished.formUnion(verified.relinquished)
             } else {
                 declinedPasswordRestore = true
             }
         }
         // The session ticker stops at release. A late registry update need not send
         // another notification, so keep checking until the restore is verified.
-        if engine.claims[.sleepDisabled]?.owned == true && !wantedSlots.contains(.sleepDisabled) {
-            if sleepRestoreCheck == nil {
+        if engine.claims.contains(where: { $0.value.owned && !wantedSlots.contains($0.key) }) {
+            if restoreCheck == nil {
                 let check = DispatchWorkItem { [weak self] in
-                    self?.sleepRestoreCheck = nil
-                    self?.reconcileClaims(trigger: "sleep-restore-check")
+                    self?.restoreCheck = nil
+                    self?.reconcileClaims(trigger: "restore-check")
                 }
-                sleepRestoreCheck = check
-                let delay = trigger == "sleep-restore-check" ? ClaimEngine.retryDelay : 1
+                restoreCheck = check
+                let delay = trigger == "restore-check" ? ClaimEngine.retryDelay : 1
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: check)
             }
         } else {
-            sleepRestoreCheck?.cancel()
-            sleepRestoreCheck = nil
+            restoreCheck?.cancel()
+            restoreCheck = nil
         }
         // Sleep is allowed again, but macOS only re-checks the lid on the next lid event. If the
         // session ended with the lid already shut, sleep now rather than stay awake in a bag.
         if outcome.released.contains(.sleepDisabled), LidWatcher.isLidClosed, !DisplaySleep.hasExternalDisplay {
             DisplaySleep.sleepSystemNow()
         }
-        let states = engine.claims.mapValues(\.state)
-        if states != claimStates { claimStates = states }
+        updateSettings(relinquished: outcome.relinquished)
         if !outcome.changed.isEmpty { prefsWatcher?.kick() }
     }
 

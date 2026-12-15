@@ -148,7 +148,7 @@ test("a failed sleep restore cannot be hidden by a stale zero") {
     let out = e.reconcile(wanted: [], trigger: "stop")
     expect(e.holdsAnything && out.failedRelease.first?.slot == .sleepDisabled, "still responsible")
     b.values[.sleepDisabled] = 0
-    e.sleepRestoredWithPassword()
+    e.restoredWithPassword(lid)
     expect(e.reconcile(wanted: [], trigger: "password-restore").released == lid && e.isEmpty, "verified privileged restore")
 }
 
@@ -252,7 +252,12 @@ test("changed away and back to the target still stays (it is the user's choice n
     let b = FakeBackend()
     let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
     e.reconcile(wanted: [.chargerPowerMode], trigger: "start")
+    let clock = Date()
+    e.now = { clock }
     b.values[.chargerPowerMode] = 0; e.refresh(trigger: "n"); e.reconcile(wanted: [.chargerPowerMode], trigger: "n")
+    expect(e.holdsAnything, "one original reading might be stale")
+    e.now = { clock.addingTimeInterval(2) }
+    e.reconcile(wanted: [.chargerPowerMode], trigger: "tick")
     b.values[.chargerPowerMode] = 2; e.refresh(trigger: "n"); e.reconcile(wanted: [.chargerPowerMode], trigger: "n")
     expect(e.state(of: .chargerPowerMode) == .relinquished, "not re-claimed mid-session")
     e.reconcile(wanted: [], trigger: "stop")
@@ -310,6 +315,144 @@ test("an outside change that lands during a write is still journaled") {
     expect(e.values[.chargerPowerMode] == 1, "the read after the write picks it up")
     expect(j.count("events", where: "kind='observe' AND slot='power-mode-charger' AND observed=1 AND trigger='start'") == 1, "and journals it as observed")
     expect(j.count("events", where: "kind='observe' AND slot='sleep-disabled'") == 1, "the engine's own write is recorded by its claim event alone")
+}
+
+for mode in [Slot.chargerPowerMode, .batteryPowerMode] {
+    let wanted: Set<Slot> = [mode]
+    test("\(mode) keeps a stale successful write through restart and verifies the exact original") {
+        let j = openJournal(freshJournalURL())
+        let b = FakeBackend([mode: 1])
+        b.readOverride = [mode: 1]
+        var e = try! ClaimEngine(journal: j, backend: b)
+        e.reconcile(wanted: wanted, trigger: "start")
+        expect(e.claims[mode]?.owned == true && e.claims[mode]?.original == 1, "held original Low Power")
+        e = try! ClaimEngine(journal: j, backend: b)
+        e.reconcile(wanted: wanted, trigger: "resume")
+        expect(e.holdsAnything && b.writes.count == 1, "restart never drops or overwrites pending original")
+        e.reconcile(wanted: [], trigger: "stop")
+        expect(e.holdsAnything && b.writes.map(\.1) == [2, 1], "explicit restore despite stale original")
+        b.readOverride = nil
+        b.values[mode] = 2
+        e.now = { Date().addingTimeInterval(2) }
+        let out = e.reconcile(wanted: [], trigger: "verify")
+        expect(out.released == wanted && b.values[mode] == 1 && e.isEmpty, "late apply undone")
+        expect(!j.eventKinds().contains("claim-skip"), "never misclassified as external")
+    }
+
+    test("\(mode) missing readings, failed restores and distinct outside choices") {
+        let b = FakeBackend([mode: 0])
+        let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
+        b.duringWrite = { [weak b] in b?.readOverride = [:] }
+        e.reconcile(wanted: wanted, trigger: "start")
+        e.reconcile(wanted: [], trigger: "stop")
+        expect(e.holdsAnything, "unreadable profile remains owned")
+        b.readOverride = nil
+        b.failWrites = true
+        b.duringWrite = { [weak b] in b?.readOverride = [mode: 0] }
+        let failed = e.reconcile(wanted: [], trigger: "verify")
+        expect(e.holdsAnything && failed.failedRelease.count == 1, "failed write plus stale original is not success")
+        b.failWrites = false
+        b.duringWrite = nil
+        b.readOverride = nil
+        e.now = { Date().addingTimeInterval(31) }
+        b.duringWrite = { [weak b] in b?.readOverride = [mode: 2] }
+        e.reconcile(wanted: [], trigger: "retry")
+        expect(e.holdsAnything, "successful restore still needs verification")
+        b.readOverride = [mode: 1]
+        e.reconcile(wanted: [], trigger: "outside")
+        expect(e.isEmpty && b.writes.count == 3, "new third mode wins during verification")
+    }
+
+    test("\(mode) legacy recovery and late stale notification") {
+        let j = openJournal(freshJournalURL())
+        j.log(.init("claim-failed", slot: mode.rawValue, observed: 0, original: 0, target: 2, status: 0))
+        let b = FakeBackend([mode: 2])
+        let e = try! ClaimEngine(journal: j, backend: b)
+        e.reconcile(wanted: wanted, trigger: "resume")
+        expect(e.state(of: mode) == .held && e.claims[mode]?.original == 0, "adopted old successful write")
+        b.readOverride = [mode: 0]
+        e.refresh(trigger: "stale")
+        e.reconcile(wanted: wanted, trigger: "notification")
+        b.readOverride = nil
+        e.now = { Date().addingTimeInterval(2) }
+        e.reconcile(wanted: wanted, trigger: "tick")
+        expect(e.state(of: mode) == .held, "fresh retry rejects transient mismatch")
+        e.reconcile(wanted: [], trigger: "stop")
+        expect(e.isEmpty && b.values[mode] == 0, "original restored")
+        expect((try! ClaimEngine(journal: j, backend: b)).isEmpty, "closed incident stays closed")
+    }
+}
+
+test("setting indicators separate ownership, observed values and pending restores") {
+    for slot in Slot.allCases {
+        func status(_ claim: ClaimEngine.State?, _ value: Int?, wanted: Bool = true) -> SettingStatus {
+            SettingStatus(slot: slot, claim: claim, wanted: wanted, value: value, changed: false)
+        }
+        expect(status(.held, slot.target).owner == .managing, "managed only with target present")
+        expect(status(.external, slot.target).owner == .external, "pre-existing target labeled external")
+        expect(status(.held, 0).owner == .uncertain && status(.held, 0).warning, "discrepancy retains responsibility")
+        expect(status(.pending, nil).warning, "unknown read is visible")
+        expect(status(.held, slot.target, wanted: false).owner == .restoring, "pending restore even while off")
+        expect(status(.relinquished, 0).changed && status(.relinquished, 0).owner == .external, "outside change is explicit")
+        expect(status(nil, nil).owner == .unavailable, "no false success when claiming failed")
+    }
+}
+
+test("warnings survive session stop and acknowledgment never drops responsibility") {
+    let b = FakeBackend()
+    let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
+    var monitor = SettingMonitor()
+    func update(_ wanted: Set<Slot>) -> [Slot: SettingStatus] {
+        e.refresh(trigger: "notification")
+        let out = e.reconcile(wanted: wanted, trigger: "test")
+        return monitor.update(engine: e, wanted: wanted, relinquished: out.relinquished)
+    }
+    let active: Set<Slot> = [.chargerPowerMode, .sleepDisabled]
+    _ = update([])
+    expect(update(active).values.allSatisfy { !$0.warning }, "our writes do not warn")
+    b.values[.sleepDisabled] = 0
+    b.values[.chargerPowerMode] = 1
+    let changed = update(active)
+    expect(changed[.sleepDisabled]?.owner == .uncertain && changed[.sleepDisabled]?.discrepancy == true,
+           "ambiguous sleep reading stays our responsibility")
+    expect(changed[.chargerPowerMode]?.changed == true && changed[.chargerPowerMode]?.owner == .external,
+           "charger handoff visible independently")
+    monitor.acknowledge(.chargerPowerMode)
+    expect(update(active)[.sleepDisabled]?.needsAcknowledgment == true, "dismissing one warning preserves the others")
+    monitor.acknowledge(.sleepDisabled)
+    let seen = update(active)
+    expect(seen[.sleepDisabled]?.warning == true && e.holdsAnything, "acknowledgment cannot hide an unresolved restore")
+    expect(seen[.chargerPowerMode]?.needsAcknowledgment == false && seen[.chargerPowerMode]?.changed == true,
+           "acknowledged handoff remains labeled")
+    b.values[.sleepDisabled] = 1
+    b.values[.batteryPowerMode] = 1
+    expect(update(active)[.batteryPowerMode]?.warning == true, "unmanaged change also warns")
+    let off = update([])
+    expect(off[.batteryPowerMode]?.warning == true && off[.sleepDisabled]?.warning == false, "only outside change survives stop")
+    monitor.acknowledge(.batteryPowerMode)
+    expect(update([]).values.allSatisfy { !$0.warning }, "dismissed without changing power")
+    expect(b.values[.sleepDisabled] == 0 && b.values[.chargerPowerMode] == 1 && b.values[.batteryPowerMode] == 1,
+           "sleep restored and outside choices respected")
+    _ = update([.chargerPowerMode])
+    b.values[.chargerPowerMode] = 0
+    let handoff = update([])
+    expect(handoff[.chargerPowerMode]?.warning == true && e.isEmpty, "handoff on the last read is visible after stop")
+}
+
+test("pre-existing targets warn independently without claiming them") {
+    let b = FakeBackend([.sleepDisabled: 1, .batteryPowerMode: 2, .chargerPowerMode: 2])
+    let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
+    var monitor = SettingMonitor()
+    func update(_ wanted: Set<Slot>) -> [Slot: SettingStatus] {
+        let out = e.reconcile(wanted: wanted, trigger: "test")
+        return monitor.update(engine: e, wanted: wanted, relinquished: out.relinquished)
+    }
+    expect(update(all).values.allSatisfy { $0.warning && !$0.changed && $0.owner == .external }, "all three are pre-existing")
+    monitor.acknowledge(.sleepDisabled)
+    expect(update(all).values.filter { $0.warning }.count == 2, "only the selected notice disappears")
+    _ = update([])
+    expect(update(all).values.allSatisfy { $0.warning }, "the next session warns again")
+    expect(b.writes.isEmpty && !e.holdsAnything, "no changes to external settings")
 }
 
 // MARK: Crash points
@@ -437,6 +580,7 @@ test("a failed restore that the app then makes with a password clears the claim"
     b.failWrites = true
     e.reconcile(wanted: [], trigger: "stop")
     b.values[.chargerPowerMode] = 0
+    e.restoredWithPassword([.chargerPowerMode])
     e.refresh(trigger: "password-restore")
     e.reconcile(wanted: [], trigger: "password-restore")
     expect(e.isEmpty && b.writes.count == 2, "claim cleared once the value is back, with no further write")
