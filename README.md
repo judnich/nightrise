@@ -5,7 +5,7 @@ Nightrise is a minimalist native macOS menu bar app that keeps your Mac awake an
 - **Just works.** Pick a duration and go. There's no tutorial or setup wizard required.
 - **Simple and clean.** A native menu bar app with Liquid Glass that follows your light/dark mode.
 - **Good defaults.** Activating "Stay awake" allows the display to sleep and lock normally by default. Settings let you keep the display awake too, use High Power mode, change the low-battery cutoff, etc.
-- **Safe and reliable.** It restores every system setting it changes, leaves alone the ones you change yourself, and recovers by itself after a crash or a power loss.
+- **Safe and reliable.** It restores the settings it changes and recovers by itself after a crash or a power loss.
 - **System utilization at a glance.** Plots CPU, memory, network, power draw, heat, battery, and lid state over time.
 
 <p>
@@ -76,8 +76,10 @@ Lid-closed mode and High Power mode are system settings. For each one:
 - When a session starts, Nightrise records the current value and changes it, unless it already
   has the wanted value.
 - When the session ends, Nightrise restores the recorded value.
-- If you or another app change the setting during the session, Nightrise stops managing it and
-  doesn't restore it.
+- If you or another app change the power mode during the session, Nightrise leaves that choice alone.
+- Once Nightrise attempts to disable sleep, it keeps responsibility for enabling sleep again.
+  macOS can briefly report an old value after a change. Even if another app changes the flag
+  in the meantime, Nightrise explicitly enables sleep at the end and checks the result.
 
 Each change is written to a journal before it is made, so that after a crash or power loss the
 next launch can restore the settings and resume the session.

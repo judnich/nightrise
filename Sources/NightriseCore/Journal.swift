@@ -430,6 +430,17 @@ public final class Journal: @unchecked Sendable {
         return out
     }
 
+    /// Older builds deleted the claim on a stale read even when pmset succeeded.
+    /// A later claim-skip or external-end does not undo that write. A restore does.
+    func hasUnrestoredSleepWrite() throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return try queryInt("""
+            SELECT kind = 'claim-failed' AND status = 0 AND original = 0 AND target = 1
+            FROM events WHERE slot = 'sleep-disabled' AND (kind = 'restored' OR (kind = 'claim-failed' AND status = 0))
+            ORDER BY id DESC LIMIT 1
+            """) == 1
+    }
+
     /// Writes (or with `row == nil`, removes) a slot's claim together with the event explaining
     /// it, durably and atomically. Returns false if the write failed.
     @discardableResult

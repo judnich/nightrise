@@ -20,11 +20,16 @@ enum PrivilegedPower {
 
     // MARK: Setup
 
-    /// True when sudo will run `pmset disablesleep` without a password. Checked by re-applying the
-    /// current value (a no-op); `sudo -l` isn't reliable because it ignores NOPASSWD.
+    /// Never issue an unjournaled disable. When already disabled, check the policy
+    /// without writing: a stale one could otherwise reverse a concurrent restore.
+    /// Only the actual sudo -n write proves passwordless access.
     static var canSetSleepDisabled: Bool {
         SystemPower.lock.withLock {
-            SystemPower.sudoPmset(Slot.sleepDisabled.pmsetArguments(SystemPower.isSleepDisabled ? 1 : 0)).ok
+            guard let disabled = SystemPower.sleepDisabledReading else { return false }
+            if disabled {
+                return SystemPower.run("/usr/bin/sudo", ["-n", "-l", pmset] + Slot.sleepDisabled.pmsetArguments(0)).status == 0
+            }
+            return SystemPower.sudoPmset(Slot.sleepDisabled.pmsetArguments(0)).ok
         }
     }
 

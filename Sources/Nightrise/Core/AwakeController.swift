@@ -121,6 +121,7 @@ final class AwakeController: ObservableObject {
     // Journal and claims (nil in debug runs, and if the journal can't be opened).
     private var journal: Journal?
     private var engine: ClaimEngine?
+    private var sleepRestoreCheck: DispatchWorkItem?
     private var prefsWatcher: PrefsWatcher?
     private var lidWatcher: LidWatcher?
     private var memoryPressure: DispatchSourceMemoryPressure?
@@ -738,12 +739,29 @@ final class AwakeController: ObservableObject {
         if !outcome.failedRelease.isEmpty && !declinedPasswordRestore {
             if PrivilegedPower.restoreWithPassword(outcome.failedRelease) {
                 let restored = Set(outcome.failedRelease.map(\.slot))
+                if restored.contains(.sleepDisabled) { engine.sleepRestoredWithPassword() }
                 engine.refresh(trigger: "password-restore")
                 outcome = engine.reconcile(wanted: wantedSlots, trigger: "password-restore")
-                outcome.released.formUnion(restored)
+                outcome.released.formUnion(restored.subtracting([.sleepDisabled]))
             } else {
                 declinedPasswordRestore = true
             }
+        }
+        // The session ticker stops at release. A late registry update need not send
+        // another notification, so keep checking until the restore is verified.
+        if engine.claims[.sleepDisabled]?.owned == true && !wantedSlots.contains(.sleepDisabled) {
+            if sleepRestoreCheck == nil {
+                let check = DispatchWorkItem { [weak self] in
+                    self?.sleepRestoreCheck = nil
+                    self?.reconcileClaims(trigger: "sleep-restore-check")
+                }
+                sleepRestoreCheck = check
+                let delay = trigger == "sleep-restore-check" ? ClaimEngine.retryDelay : 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: check)
+            }
+        } else {
+            sleepRestoreCheck?.cancel()
+            sleepRestoreCheck = nil
         }
         // Sleep is allowed again, but macOS only re-checks the lid on the next lid event. If the
         // session ended with the lid already shut, sleep now rather than stay awake in a bag.

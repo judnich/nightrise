@@ -40,7 +40,8 @@ final class FakeBackend: SlotBackend {
     /// Called in the middle of each write, like a timer firing while `pmset` runs.
     var duringWrite: (() -> Void)?
     init(_ values: [Slot: Int] = [.sleepDisabled: 0, .chargerPowerMode: 0, .batteryPowerMode: 0]) { self.values = values }
-    func read() -> [Slot: Int] { values }
+    var readOverride: [Slot: Int]?
+    func read() -> [Slot: Int] { readOverride ?? values }
     func write(_ slot: Slot, _ value: Int) -> WriteResult {
         writes.append((slot, value))
         duringWrite?()
@@ -91,6 +92,114 @@ test("claim sets the target and release restores the original") {
     expect(b.values == [.sleepDisabled: 0, .chargerPowerMode: 1, .batteryPowerMode: 0], "originals restored (Low stays Low)")
     expect(e.isEmpty && (try? j.claims())?.isEmpty == true, "no claims left")
     expect(out.released == all, "all reported released")
+}
+
+test("successful sleep disable survives stale reads, notifications and restart") {
+    let url = freshJournalURL()
+    let b = FakeBackend()
+    do {
+        let j = openJournal(url)
+        let e = try! ClaimEngine(journal: j, backend: b)
+        b.readOverride = [.sleepDisabled: 0]
+        e.reconcile(wanted: lid, trigger: "start")
+        for _ in 0..<3 {
+            e.refresh(trigger: "notification")
+            e.reconcile(wanted: lid, trigger: "tick")
+        }
+        expect(e.state(of: .sleepDisabled) == .held && (try? j.claims()) == [heldLid], "stale zero keeps durable ownership")
+        expect(b.writes.count == 1 && !j.eventKinds().contains("claim-failed"), "no duplicate write or false failure")
+    }
+    let e = try! ClaimEngine(journal: openJournal(url), backend: b)
+    e.reconcile(wanted: lid, trigger: "launch")
+    b.readOverride = nil
+    e.refresh(trigger: "late")
+    e.reconcile(wanted: lid, trigger: "late")
+    expect(e.state(of: .sleepDisabled) == .held, "late one is ours")
+    b.readOverride = [.sleepDisabled: 0]
+    e.refresh(trigger: "stale-again")
+    e.reconcile(wanted: lid, trigger: "stale-again")
+    e.reconcile(wanted: [], trigger: "stop")
+    e.now = { Date().addingTimeInterval(2) }
+    let out = e.reconcile(wanted: [], trigger: "check")
+    expect(out.released == lid && b.writes.map { $0.1 } == [1, 0] && e.isEmpty, "restore even when the last read said zero")
+}
+
+test("missing sleep reads retain ownership until a successful restore is observed") {
+    let b = FakeBackend()
+    let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
+    b.duringWrite = { [weak b] in b?.readOverride = [:] }
+    e.reconcile(wanted: lid, trigger: "start")
+    expect(e.holdsAnything, "unreadable after disable")
+    let out = e.reconcile(wanted: [], trigger: "stop")
+    expect(e.holdsAnything && out.released.isEmpty && out.failedRelease.isEmpty, "no false success or password prompt")
+    b.readOverride = [.sleepDisabled: 1]
+    e.reconcile(wanted: [], trigger: "tick")
+    expect(e.holdsAnything && b.writes.count == 2, "stale one after restore keeps ownership without spinning")
+    b.readOverride = nil
+    expect(e.reconcile(wanted: [], trigger: "tick").released == lid && e.isEmpty, "verified later")
+}
+
+test("a failed sleep restore cannot be hidden by a stale zero") {
+    let b = FakeBackend()
+    let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
+    e.reconcile(wanted: lid, trigger: "start")
+    b.failWrites = true
+    b.readOverride = [.sleepDisabled: 0]
+    let out = e.reconcile(wanted: [], trigger: "stop")
+    expect(e.holdsAnything && out.failedRelease.first?.slot == .sleepDisabled, "still responsible")
+    b.values[.sleepDisabled] = 0
+    e.sleepRestoredWithPassword()
+    expect(e.reconcile(wanted: [], trigger: "password-restore").released == lid && e.isEmpty, "verified privileged restore")
+}
+
+test("a failed retry invalidates the earlier unconfirmed restore") {
+    let b = FakeBackend()
+    let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
+    var clock = Date()
+    e.now = { clock }
+    e.reconcile(wanted: lid, trigger: "start")
+    b.readOverride = [.sleepDisabled: 1]
+    e.reconcile(wanted: [], trigger: "stop")
+    b.values[.sleepDisabled] = 1
+    b.failWrites = true
+    clock = clock.addingTimeInterval(ClaimEngine.retryDelay + 1)
+    let retry = e.reconcile(wanted: [], trigger: "retry")
+    expect(retry.failedRelease.first?.slot == .sleepDisabled, "retry failed")
+    b.readOverride = [.sleepDisabled: 0]
+    let check = e.reconcile(wanted: [], trigger: "notification")
+    expect(e.holdsAnything && check.released.isEmpty, "a stale zero cannot confirm a failed retry")
+}
+
+test("older successful writes marked failed are recovered even after an external classification") {
+    let j = openJournal(freshJournalURL())
+    let slot = Slot.sleepDisabled.rawValue
+    j.log(.init("claim-failed", slot: slot, observed: 0, original: 0, target: 1, status: 0))
+    j.setClaim(slot: slot, .init(slot: slot, state: "external", original: nil, target: 1),
+               event: .init("claim-skip", slot: slot, observed: 1, target: 1))
+    let b = FakeBackend([.sleepDisabled: 1])
+    let e = try! ClaimEngine(journal: j, backend: b)
+    expect(e.holdsAnything && (try? j.claims()) == [heldLid], "legacy evidence restores ownership")
+    expect(e.reconcile(wanted: [], trigger: "launch").released == lid, "stranded sleep setting repaired")
+    b.values[.sleepDisabled] = 1
+    let next = try! ClaimEngine(journal: j, backend: b)
+    next.reconcile(wanted: [], trigger: "launch")
+    expect(next.isEmpty && b.writes.count == 1, "a later restore closes that incident")
+}
+
+test("immediate stop before the disable becomes visible catches a late one") {
+    let b = FakeBackend()
+    let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
+    var clock = Date()
+    e.now = { clock }
+    b.readOverride = [.sleepDisabled: 0]
+    e.reconcile(wanted: lid, trigger: "start")
+    e.reconcile(wanted: [], trigger: "stop")
+    expect(e.holdsAnything && b.writes.last?.1 == 0, "sent restore but the unchanged zero may be stale")
+    b.readOverride = nil
+    b.values[.sleepDisabled] = 1
+    clock = clock.addingTimeInterval(2)
+    let out = e.reconcile(wanted: [], trigger: "sleep-restore-check")
+    expect(out.released == lid && b.writes.map { $0.1 } == [1, 0, 0], "undo the late disable")
 }
 
 test("a slot already at the target is never touched") {
@@ -205,7 +314,7 @@ test("an outside change that lands during a write is still journaled") {
 
 // MARK: Crash points
 
-test("crash after the intent, before the write: claim dropped, nothing written") {
+test("uncertain sleep intent at launch is explicitly undone") {
     let url = freshJournalURL()
     let b = FakeBackend()
     do {
@@ -216,7 +325,9 @@ test("crash after the intent, before the write: claim dropped, nothing written")
     let e = try! ClaimEngine(journal: openJournal(url), backend: b)
     expect(e.state(of: .sleepDisabled) == .pending, "pending claim loaded from disk")
     e.reconcile(wanted: [], trigger: "launch")
-    expect(e.isEmpty && b.writes.isEmpty && b.values[.sleepDisabled] == 0, "dropped without a write")
+    e.now = { Date().addingTimeInterval(2) }
+    e.reconcile(wanted: [], trigger: "check")
+    expect(e.isEmpty && b.writes.map { $0.1 } == [0], "explicit restore even if the disable never landed")
 }
 
 test("crash after the write, before the outcome: restored on next launch") {
@@ -266,7 +377,7 @@ test("crash, then the user changes the setting before relaunch: their change win
     expect(e.isEmpty, "claim dropped")
 }
 
-test("crash mid-restore: the restore is not repeated") {
+test("crash mid-restore: repeat the idempotent sleep restore") {
     let url = freshJournalURL()
     let b = FakeBackend()
     do {
@@ -277,19 +388,21 @@ test("crash mid-restore: the restore is not repeated") {
     let writesBefore = b.writes.count
     let e = try! ClaimEngine(journal: openJournal(url), backend: b)
     e.reconcile(wanted: [], trigger: "launch")
-    expect(e.isEmpty && b.writes.count == writesBefore, "claim dropped, nothing written")
+    e.now = { Date().addingTimeInterval(2) }
+    e.reconcile(wanted: [], trigger: "check")
+    expect(e.isEmpty && b.writes.count == writesBefore + 1 && b.writes.last?.1 == 0, "confirmed sleep is enabled")
 }
 
 // MARK: Failures
 
-test("a failed claim leaves no claim and backs off before retrying") {
+test("a failed sleep disable retains intent and backs off before retrying") {
     let b = FakeBackend()
     b.failWrites = true
     let e = try! ClaimEngine(journal: openJournal(freshJournalURL()), backend: b)
     var clock = Date()
     e.now = { clock }
     e.reconcile(wanted: lid, trigger: "start")
-    expect(e.isEmpty, "no claim after a failed write")
+    expect(e.state(of: .sleepDisabled) == .pending, "retain ambiguous sleep write")
     for _ in 0..<10 { e.reconcile(wanted: lid, trigger: "tick") }
     expect(b.writes.count == 1, "not retried on every pass")
     b.failWrites = false

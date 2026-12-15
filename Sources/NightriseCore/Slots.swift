@@ -60,7 +60,8 @@ public final class SystemPower: SlotBackend {
     public static let lock = NSRecursiveLock()
 
     public func read() -> [Slot: Int] {
-        var out: [Slot: Int] = [.sleepDisabled: Self.isSleepDisabled ? 1 : 0]
+        var out: [Slot: Int] = [:]
+        if let disabled = Self.sleepDisabledReading { out[.sleepDisabled] = disabled ? 1 : 0 }
         if let modes = Self.powerModes() {
             if let b = modes.battery { out[.batteryPowerMode] = b }
             if let c = modes.charger { out[.chargerPowerMode] = c }
@@ -74,18 +75,22 @@ public final class SystemPower: SlotBackend {
 
     /// Whether the system-wide SleepDisabled flag is set. Read from the IO registry (no process
     /// spawn), falling back to `pmset -g` if the property is missing.
-    public static var isSleepDisabled: Bool {
+    public static var sleepDisabledReading: Bool? {
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         if root != 0 {
             defer { IOObjectRelease(root) }
             if let v = IORegistryEntryCreateCFProperty(root, "SleepDisabled" as CFString, kCFAllocatorDefault, 0)?
                 .takeRetainedValue() as? Bool { return v }
         }
-        return run(pmset, ["-g"]).output.split(separator: "\n").contains { line in
+        let result = run(pmset, ["-g"])
+        guard result.status == 0, !result.output.isEmpty else { return nil }
+        return result.output.split(separator: "\n").contains { line in
             let parts = line.split(whereSeparator: \.isWhitespace)
             return parts.first == "SleepDisabled" && parts.last == "1"
         }
     }
+
+    public static var isSleepDisabled: Bool { sleepDisabledReading ?? false }
 
     /// Current power mode per source, or nil if this Mac doesn't support power modes.
     public static func powerModes() -> (battery: Int?, charger: Int?)? {
