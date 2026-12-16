@@ -139,16 +139,22 @@ final class StatusItemController: NSObject {
     // MARK: Menu bar button
 
     private struct ButtonState: Equatable {
-        enum Icon: Equatable { case attention, settings, lowBattery, cup(steaming: Bool) }
+        enum Icon: Equatable { case attention, settings, lowBattery, cup(steaming: Bool), unlimited(battery: Int?) }
         var icon: Icon, tint: NSColor?, title: String
     }
 
     private func updateButton() {
         guard let button = statusItem.button else { return }
         // A blocking problem (see `AwakeController.needsAttention`) outranks everything else.
-        let icon: ButtonState.Icon = controller.needsAttention ? .attention
-            : controller.settingWarning ? .settings
-            : controller.nearBatteryCutoff ? .lowBattery : .cup(steaming: controller.isActive)
+        let icon: ButtonState.Icon
+        if controller.needsAttention { icon = .attention }
+        else if controller.settingWarning { icon = .settings }
+        else if controller.nearBatteryCutoff { icon = .lowBattery }
+        else if controller.showCountdownInMenuBar, controller.session == .indefinite {
+            icon = .unlimited(battery: controller.power.isOnACPower ? nil : controller.power.batteryPercent)
+        } else {
+            icon = .cup(steaming: controller.isActive)
+        }
         let warning = controller.needsAttention || controller.nearBatteryCutoff
         let tint: NSColor? = warning ? .systemOrange : timeoutTint
         // Near the battery cutoff the countdown can't be trusted, so a warning shows no time.
@@ -171,6 +177,9 @@ final class StatusItemController: NSObject {
             // An orange battery replaces the cup until the session ends.
             label = "Nightrise: battery low"
             button.image = Self.warningImage("battery.25percent", description: label)
+        case .unlimited(let battery):
+            label = "Nightrise: Stay Awake indefinitely" + (battery.map { ", battery \($0)%" } ?? "")
+            button.image = CupIcon.unlimitedImage(battery: battery)
         case .cup(let steaming):
             // A plain cup while the Mac sleeps normally and a steaming one while it is being
             // kept awake. It is a template image, which the menu bar tints, until a timer nears

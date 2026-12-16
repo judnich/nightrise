@@ -93,6 +93,47 @@ enum CupIcon {
         return image
     }
 
+    /// Keep the full symbol on AC or when the charge is unknown. On battery the
+    /// horizontal clip measures charge across the width, not along the path.
+    static func unlimitedImage(battery: Int?) -> NSImage {
+        let percent = min(100, max(0, battery ?? 100))
+        let image = NSImage(size: NSSize(width: 42, height: 18), flipped: true) { _ in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let dark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let ink: NSColor = dark ? .white : .black
+            let fill: NSColor
+            switch percent {
+            case ...15: fill = dark ? NSColor(srgbRed: 1.000, green: 0.400, blue: 0.365, alpha: 1)
+                                   : NSColor(srgbRed: 0.808, green: 0.129, blue: 0.200, alpha: 1)
+            case ...25: fill = dark ? NSColor(srgbRed: 1.000, green: 0.631, blue: 0.180, alpha: 1)
+                                   : NSColor(srgbRed: 0.808, green: 0.345, blue: 0.000, alpha: 1)
+            case ...40: fill = dark ? NSColor(srgbRed: 1.000, green: 0.855, blue: 0.263, alpha: 1)
+                                   : NSColor(srgbRed: 0.686, green: 0.475, blue: 0.000, alpha: 1)
+            default: fill = ink
+            }
+            draw(steaming: true, in: CGRect(x: 0, y: 0, width: 18, height: 18),
+                 color: ink.cgColor, context: context)
+            context.translateBy(x: 22, y: 0)
+            context.setLineWidth(2.2)
+            context.setLineJoin(.round)
+            let width = 20 * CGFloat(percent) / 100
+            for (x, length, color) in [(CGFloat.zero, width, fill), (width, 20 - width, ink.withAlphaComponent(0.32))] where length > 0 {
+                context.saveGState()
+                context.clip(to: CGRect(x: x, y: 0, width: length, height: 18))
+                context.setStrokeColor(color.cgColor)
+                context.addPath(infinity)
+                context.strokePath()
+                context.restoreGState()
+            }
+            return true
+        }
+        image.isTemplate = percent > 40
+        return image
+    }
+
+    private static let infinity = SVGPath.parse(
+        "M10 9C7 5.7 6.4 5 5.1 5a4 4 0 0 0 0 8C8 13 12 5 14.9 5a4 4 0 0 1 0 8C13.6 13 13 12.3 10 9Z")
+
     /// Strokes the icon into `rect` of a context whose y axis points down.
     static func draw(steaming: Bool, in rect: CGRect, color: CGColor, context: CGContext) {
         let scale = min(rect.width, rect.height) / grid

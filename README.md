@@ -39,6 +39,9 @@ download yet, and the app is signed for the Mac that builds it.
 - Switching it off and on again resumes the same end time
 - The menu bar cup steams while a session is running and shows a countdown, which turns yellow,
   orange and red over the last half hour
+- With “Show time left” on, unlimited sessions show ∞ beside the cup. On battery, the bright
+  part of ∞ shows the remaining charge and turns yellow, orange, then red as the battery drains.
+  The low-battery warning still takes priority near the configured cutoff.
 - Warns when the battery is projected to run out before the timer does, going by recent power use
 
 **System Utilization**
